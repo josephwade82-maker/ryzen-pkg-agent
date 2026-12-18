@@ -1,0 +1,287 @@
+# Ryzen package agent (starter pack)
+
+This agent rebuilds Ubuntu/Debian source packages with flags tuned for AMD Ryzen CPUs.
+It fetches the source code, makes a flag plan with an LLM, fetches official patches
+for open CVEs, builds the package in a clean chroot, asks the LLM for a fix when the
+build fails, runs the package's own test suite in the same chroot, checks that the
+Ryzen flags were really used, and compares a command between the stock binary and
+the new binary. A failed test fails the run.
+
+Base: **Ubuntu 26.10 (Stonking Stingray)**, the latest Ubuntu release (October 2026).
+Toolchain: GCC 15.2, LLVM/Clang 22, Rust 1.97, Python 3.14, glibc 2.43.
+26.10 is an interim release (support ends July 2027). For a long-lived build host,
+use **Ubuntu 26.04 LTS** instead. The scripts also work there (GCC 15.2, LLVM 21, Rust 1.93).
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `ryzen_pkg_agent.py` | Main pipeline: fetch, plan, CVE check, build with repair, PGO, tests, flag check, benchmark. |
+| `cve_patch.py` | Finds open CVEs for the fetched version, fetches official patches, checks and applies them. |
+| `Dockerfile` | Ubuntu 26.10 image with the full toolchain. |
+| `setup_toolchain.sh` | Installs the same tools on an Ubuntu 26.10 or 26.04 host and enables `deb-src`. |
+| `check_test_gate.py` | Self-check: a tuned build with broken behavior must fail the test gate. |
+
+Python 3.10+ is enough. The code uses the standard library only, so there is no `pip install` step.
+
+## Quick start
+
+On an Ubuntu 26.10 (or 26.04) host:
+
+```bash
+sudo bash setup_toolchain.sh
+export LLM_API_KEY="..."            # cloud LLM key; keep it out of files
+export LLM_BASE_URL="https://api.openai.com/v1"   # optional, any OpenAI-compatible API
+export LLM_MODEL="gpt-4o"                         # optional
+python3 ryzen_pkg_agent.py --package gawk --arch znver4 --benchmark-cmd "gawk --version"
+```
+
+With Docker:
+
+```bash
+docker build -t ryzen-agent .
+docker run --rm -it -v "$PWD/work:/work" -e LLM_API_KEY ryzen-agent \
+  --package gawk --arch znver4
+```
+
+The image sets `RYZEN_WORK_DIR=/work`, so sources and `.deb` files stay in the mounted volume.
+The image also sets `RYZEN_SANDBOX=host`: the container is already clean, and Docker
+blocks the mounts that the chroot sandbox needs. With `--sandbox host` inside the
+container, builds still cannot see the host's libraries.
+
+## Options
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--package`, `-p` | required | Source package name (`apt-get source` name). |
+| `--arch` | `znver4` | `znver3`, `znver4`, `znver5`, or `native`. Checked against this CPU first. |
+| `--force-arch` | off | Build even when this CPU lacks the flags for `--arch`. Tests will crash. |
+| `--work-dir` | `/tmp/ryzen_pkg_builder` | Where sources, logs and `.deb` files go (`RYZEN_WORK_DIR` sets the default). |
+| `--jobs` | all CPUs | Value for `parallel=` in `DEB_BUILD_OPTIONS`. |
+| `--max-retries` | `3` | LLM repair attempts after a failed build. |
+| `--default-flags` | off | Skip the LLM plan and use the built-in flags. |
+| `--unattended` | off | Apply LLM repair patches without asking. For unattended runs. |
+| `--no-check` | off | Add `nocheck` to `DEB_BUILD_OPTIONS` for the build only. The test stage still runs. |
+| `--cve-patch-dir DIR` | none | Optional: apply local `CVE-<id>.patch` (or `.diff`) files from `DIR` before the fetched patches. |
+| `--test-cmd CMD` | auto-detect | Command that runs the package's test suite. |
+| `--pgo-workload CMD` | none | Run a two-pass PGO build. `CMD` runs on the pass-1 binaries and writes the profile data. |
+| `--benchmark-cmd CMD` | none | Command to compare stock vs tuned with `hyperfine`. |
+| `--sandbox` | `chroot` | `chroot` builds in a clean chroot; `host` builds on the host (not clean). `RYZEN_SANDBOX` sets the default. |
+| `--sysroot DIR` | `WORK_DIR/sysroot/<release>-<arch>` | Clean chroot directory. Reused when it exists. |
+| `--mirror URL` | `http://archive.ubuntu.com/ubuntu` | Ubuntu mirror for the clean chroot. |
+
+Each run writes `plan.json`, `build-*.log`, `tests.log`, `bench-*.json` and `state.json` in `WORK_DIR/<package>/`.
+`state.json` has `tuned` (`true`, `false`, or `null`), `stages.tests`, and the `stages.flags` details.
+
+## Clean chroot
+
+By default, the build runs in a clean chroot for this Ubuntu release. Only the basic
+toolchain and the package's `Build-Depends` are installed there. Host headers and
+libraries are not visible, so a missing `Build-Depends` fails the build instead of
+silently using a host library, and the `.deb` cannot link to host-only files.
+
+1. If the chroot directory does not exist, the agent downloads the official Ubuntu
+   base image for this release from `cdimage.ubuntu.com/ubuntu-base` (about 30 MB).
+   The release name comes from `/etc/os-release`. The chroot is cached and reused.
+2. It writes APT sources (main, universe, updates, security, with `deb-src`) and
+   installs the toolchain: compilers, debhelper, fakeroot, quilt, ccache, mold, lld,
+   cmake, meson, Rust, and friends.
+3. The source tree and work directory are bind-mounted at `/build` inside the chroot.
+   `dpkg-checkbuilddeps` runs there. Missing packages are installed with
+   `apt-get satisfy` inside the chroot, so the package's `Build-Depends` are met.
+4. `dpkg-buildpackage`, PGO passes, the test stage and LLM patch application run
+   inside the chroot with a minimal environment. Nothing from the host `PATH`,
+   `CFLAGS`, `LD_LIBRARY_PATH` or `DPKG_ADMINDIR` reaches the build. For these
+   steps the chroot root filesystem is mounted read-only. Only the bind mount
+   (source and work files), the ccache directory and a fresh `/tmp` are writable.
+   An LLM repair patch runs with only the source tree in `/build` writable, so it
+   cannot change files outside the source tree.
+
+The chroot uses Linux user namespaces and does not need root. On a normal Ubuntu
+host this works out of the box. If user namespaces are blocked (for example in a
+container), the agent stops and tells you to use `--sandbox host`. You can also pass
+`--sysroot DIR` with a chroot you prepared yourself.
+
+When the agent runs as a non-root user, a user namespace maps only one uid and gid
+to root. Some package install scripts then fail when they `chown` files to daemon
+users. For rootfs setup only, the agent compiles a small preload library that turns
+those `chown` failures into no-ops. Builds never use it. This setup helper needs
+`gcc` on the host; as root it is not needed.
+
+The extracted `.deb` files are checked on the host (`dpkg-deb`, `readelf`) and the
+benchmark runs on the host, because the stock binary comes from the host.
+
+## What the agent changes
+
+- C/C++/Fortran flags are added with `DEB_CFLAGS_APPEND`, `DEB_CXXFLAGS_APPEND` and
+  `DEB_FFLAGS_APPEND`. Existing hardening flags stay in place.
+- The linker becomes `mold`, or `lld` when `mold` is missing.
+- Rust builds get `RUSTFLAGS=-C target-cpu=<arch> ...`.
+- `ccache` is used when it is installed, so repair builds are faster.
+- On a failed build, the LLM returns a unified diff. The agent checks the diff,
+  shows it, and asks `Apply this patch? [y/N]` before it applies anything. Only
+  `y` or `yes` applies the patch; anything else, or no input (non-interactive
+  stdin), rejects it and stops the run. With `--unattended` the agent applies the
+  patch without asking. An applied patch goes in with `patch -p1`, the build runs
+  again, and the patch is saved as `ai_fix_<n>.patch`. In chroot mode the patch
+  is applied inside the sandbox with a read-only root and only the source tree
+  writable, so a patch cannot touch files outside the source tree.
+- `-frecord-gcc-switches` is added to the C/C++ flags. GCC and Clang then store their
+  flags in the `.GCC.command.line` section of each binary.
+
+## CVE patches
+
+Before the build, the agent lists the CVEs that are not fixed in the fetched package
+version. It reads the Debian security tracker JSON file (about 100 MB, cached for
+6 hours in `WORK_DIR/cve-cache/`). For each open CVE (up to 10 per run), it looks for
+official patches in this order:
+
+1. **Debian fixed version**: the lowest fixed version from the tracker that is newer
+   than your version. The agent downloads its `.debian.tar.xz` from the Debian
+   archive and takes patches from `debian/patches/` that name the CVE, or, when
+   the changelog of that version names the CVE, patches that your tree does not
+   have yet.
+2. **Ubuntu security or updates pocket**: a newer published source version for
+   the current Ubuntu series (Launchpad API and files). The agent looks this up
+   once per package and reuses the source for all CVEs. Patch selection is the
+   same as for Debian.
+3. **Upstream commit**: links on the tracker's CVE page for cgit, `git.kernel.org`,
+   GitHub (`.patch`) and GitLab (`.diff`) commits.
+
+Every patch must pass `patch -p1 --dry-run` (or `-p0`) against your source tree
+before it is applied. Applied patches go to `debian/patches/` and `debian/patches/series`
+for quilt packages. The test stage then runs on the patched tree, so a patch that
+breaks tests fails the run. A patch that is already applied counts as applied, so
+a second run does no damage.
+
+Results per CVE (`applied`, `conflict`, or `no-patch`) are printed and saved in
+`state.json` under `stages.cves`. A CVE with no official patch yet, or whose patch
+does not apply cleanly, does not fail the run. Check those by hand.
+
+When any official or local CVE patch is applied, the stage prints
+`CVE PATCHES APPLIED: ...`, sets `cve_patched` to `true` and writes the applied
+patch names to `state.json` under `stages.cve_gate.applied`. A patched build is not
+clean. It counts as a success only when the test suite passes on the patched tree.
+If the tests fail or no test suite runs, the agent stops with an error and does not
+print `Done`.
+
+## Test check
+
+`check_test_gate.py` is a small self-check for this gate. It builds a tiny
+package in the clean chroot twice: a good version whose test passes, and a broken
+version whose program prints the wrong text. The good run must finish as `TUNED`
+with passing tests. The broken run must stop with `Tests failed`, write
+`"ok": false` to `state.json`, and skip the flag check. The check then runs the
+flag check on the broken `.deb` and requires `TUNED`, so a tuned build with broken
+behavior is shown to fail the gate. Run it on a host with a prepared chroot:
+
+```bash
+python3 check_test_gate.py --sysroot /path/to/chroot --arch native
+```
+
+The test step is a gate. After the build, the agent runs the package's own test
+suite on the tuned build. The run counts as a success only when that suite passes.
+A failed test or a missing test suite stops the run and exits with code 1. There is
+no option to skip the tests.
+
+It uses the first test hook it finds:
+
+1. `--test-cmd CMD`, when you give one;
+2. a `Makefile` with a `check` target (or a `test` target) in the source root or in a
+   debhelper build directory (`obj-*`);
+3. `ctest --output-on-failure` in a build directory with `CTestTestfile.cmake`;
+4. `meson test --print-errorlogs` in a build directory with `meson-info/intro-tests.json`;
+5. when no hook is found: `dh_auto_test` in the source tree. The agent checks that
+   its output shows a test command (for example `make -j2 check`), because
+   `dh_auto_test` prints nothing and exits with code 0 when there is no test suite.
+
+The command runs in the source tree, or in the detected `obj-*` directory, inside
+the clean chroot when the sandbox is on. Its output goes to `tests.log`.
+`DEB_BUILD_OPTIONS` gets no `nocheck`, so the build stage never turns the tests off
+by itself. On a failed test or missing test suite, the agent writes `"ok": false` to
+`state.json` and stops the run. A build with no test hook fails with a hint to use
+`--test-cmd CMD`.
+
+## Flag check
+
+After the build, the agent checks that `-march=<arch>` was really used. For
+`--arch native`, GCC records the resolved arch (for example `-march=znver2`), so the
+agent asks `gcc -march=native -Q --help=target` for that name and accepts both. It
+looks at two sources:
+
+- the built binaries: `readelf -p .GCC.command.line` on each ELF file in the
+  extracted `.deb` files (first 400 ELF files);
+- the build log of the last successful build: C/C++/Fortran compile commands, and
+  all log lines, for `-march=<arch>`.
+
+The agent uses the first source that has data: binary switch records, then compile
+commands, then any build log line. It prints one of three results and saves it in
+`state.json`:
+
+| Result | `tuned` | Meaning |
+| --- | --- | --- |
+| `TUNED` | `true` | A binary switch record, a compile command, or (when there is no compile command) a build log line contains the flag. |
+| `NOT TUNED` | `false` | Compile commands or switch records exist, but none has the flag. The package ignores `DEB_*_APPEND`. |
+| `NOT VERIFIED` | `null` | No compile command, switch record, or matching log line was found. |
+
+## Limits and safety
+
+- Banned flags are removed: `-ffast-math`, `-Ofast`, `-fno-stack-*`,
+  `-D_FORTIFY_SOURCE=0` and similar. The LLM cannot re-enable them.
+- The agent checks LLM diffs before it applies them. It rejects absolute paths,
+  `..`, `debian/changelog`, `.git`, symlinks, and rename or copy headers in
+  `diff --git` form. In chroot mode the patch runs inside the read-only chroot
+  with only the source tree writable (see "Clean chroot"). With `--sandbox host`
+  the patch runs on the host source tree with the same checks.
+- `DEB_*_APPEND` reaches packages that use `dpkg-buildflags` through `dh`. A package
+  with hand-written `debian/rules` that never calls `dpkg-buildflags` will not get
+  the extra flags. The flag check reports this as `NOT TUNED` when compile commands
+  are visible in the build log.
+- The flag check is a heuristic. Stripped binaries may lose `.GCC.command.line`.
+  A quiet build log, a Rust-only build, or a build with wrapped compiler names
+  (for example `x86_64-linux-gnu-gcc-15`) can give `NOT VERIFIED` instead of
+  `TUNED`. `TUNED` from a binary record is the strongest evidence.
+- `znver5` needs GCC 14 or newer. Ubuntu 26.10 has GCC 15.2, so all three targets work.
+- Binaries built with `-march=znver*` run only on that CPU generation or newer. Before
+  the build, the agent compares `--arch` with the CPU flags in `/proc/cpuinfo` and
+  stops when flags are missing (for example `znver4` on a Zen 2 CPU, which crashes
+  tests with illegal instructions). Use `--arch native` or `--force-arch`.
+- Review every LLM patch and every CVE patch by hand before you publish a package.
+  A rejected repair patch is not applied and the run stops; the build output and
+  log stay in `WORK_DIR/<package>/` so you can fix it yourself.
+- The CVE stage needs network access to the Debian tracker, the Debian archive and
+  Launchpad. Without network, the stage is skipped with a message.
+- CVE data comes from the Debian tracker, not the Ubuntu CVE tracker. A Debian fixed
+  version is not proof that your Ubuntu version lacks the fix, so a CVE can be
+  reported as open when Ubuntu already patched it. Check the result by hand.
+- Patch selection is a heuristic. Matching uses CVE names in patch names, patch
+  bodies and changelogs. A fix that lives in a new upstream release, or a patch
+  with no CVE reference, can be reported as `no-patch`.
+- Upstream patches often touch files that are missing from release tarballs (for
+  example `ChangeLog`). Such patches are reported as `conflict` and not applied.
+- Tests run in the build tree in the clean chroot on the tuned objects, not on
+  installed packages. A suite that needs installed binaries, root, network access
+  or a running service can fail here. Use `--test-cmd CMD` to run a suitable
+  command. A package with no test suite cannot pass the run; give `--test-cmd CMD`
+  with the package's own tests.
+- A package that customizes its test step (an `override_dh_auto_test` with no
+  in-tree `check`/`test` target) may need `--test-cmd CMD` for an explicit check.
+- PGO runs the workload on the pass-1 binaries, then rebuilds. Pass 2 adds
+  `-Wno-error=coverage-mismatch` so configure test programs (`conftest`) can use
+  pass-1 profile files that do not match their source; a profile mismatch is a
+  hard error in GCC by default. The pass-1 binary should be the same package
+  version. A failed PGO step falls back to a normal build.
+- The benchmark uses `hyperfine` (3 warm-up runs, 10 runs) on the host. The command
+  string runs through the shell, so pipes and redirects work. Stock and tuned must
+  be the same program and version, and the stock binary must be on `PATH`. Small
+  differences can be noise.
+- The clean chroot uses network access to download the base image and packages.
+  First creation takes a few minutes and about 2 GB of disk. The chroot is a fixed
+  Ubuntu release from `/etc/os-release`; a package that needs a newer `Build-Depends`
+  than the release provides still fails in the chroot.
+- `--sandbox host` skips the clean chroot. Host libraries can then hide missing
+  `Build-Depends` and leak into the result. Do not use it for final packages.
+
+## Not included
+
+`sbuild`, `perf` and `reprepro` (local APT repository) are not part of this starter.

@@ -1,0 +1,1292 @@
+#!/usr/bin/env python3
+"""Ryzen package agent: fetch, tune, rebuild and check Ubuntu source packages.
+
+Stages:
+  1. Fetch the source with `apt-get source`.
+  2. Make a flag plan with an LLM, or use the default flags (--default-flags).
+  3. List open CVEs for the fetched version, fetch official patches (Debian
+     archive, Ubuntu Launchpad, upstream commit links), check that each patch
+     applies to this version, and apply it. Optional local patches with
+     --cve-patch-dir.
+  4. Build with Ryzen flags (-march=znver3|znver4|znver5|native) in a clean Ubuntu
+     chroot (default, Linux user namespaces, no root needed). The chroot has only
+     the toolchain and the package's Build-Depends, so host libraries cannot hide
+     missing dependencies or leak into the result. If the build fails, ask the LLM
+     for a unified diff, show the diff and ask yes or no before applying it
+     (--unattended applies it without asking), then build again. Builds, tests and
+     LLM patch application run with a read-only chroot; only the source tree (and
+     ccache) is writable. Optional PGO.
+     The arch is checked against this CPU first (-march=znver* code that the host
+     cannot run would crash in tests).
+  5. Run the package's own test suite on the tuned build, inside the same chroot.
+     A failed test or a missing test suite fails the run. The build counts as a
+     success only when the tests pass.
+  6. Check that the Ryzen flags were used: read the compiler command lines in the
+     build log and the switch records in the built binaries. Mark the result as
+     not tuned when the package ignores DEB_*_APPEND.
+  7. Compare a benchmark command between the stock binary and the tuned binary.
+
+Target: Ubuntu 26.10 (GCC 15, LLVM 22, Rust 1.97). Python 3.10+, stdlib only.
+Environment: LLM_API_KEY (required unless --default-flags), LLM_BASE_URL, LLM_MODEL.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import cve_patch
+
+ARCHES = {
+    "znver3": "Zen 3 (Ryzen 5000)",
+    "znver4": "Zen 4 (Ryzen 7000)",
+    "znver5": "Zen 5 (Ryzen 9000)",
+    "native": "the CPU of this machine",
+}
+
+# CPU flags that GCC enables for each -march value. Tests and benchmarks run on this
+# host, so a missing flag means built binaries hit illegal instructions.
+_ZNVER3_FLAGS = {"avx2", "bmi1", "bmi2", "fma", "movbe", "vaes", "vpclmulqdq"}
+ARCH_REQUIRED_FLAGS = {
+    "znver3": _ZNVER3_FLAGS,
+    "znver4": _ZNVER3_FLAGS | {
+        "avx512f", "avx512dq", "avx512cd", "avx512bw", "avx512vl", "avx512ifma",
+        "avx512vbmi", "avx512_vbmi2", "avx512_vnni", "gfni", "avx512_bitalg", "avx512_vpopcntdq",
+    },
+    "znver5": _ZNVER3_FLAGS | {
+        "avx512f", "avx512dq", "avx512cd", "avx512bw", "avx512vl", "avx512ifma",
+        "avx512vbmi", "avx512_vbmi2", "avx512_vnni", "gfni", "avx512_bitalg",
+        "avx512_vpopcntdq", "avx512_vp2intersect",
+    },
+}
+
+
+def host_cpu_flags() -> set[str]:
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("flags"):
+                return set(line.split(":", 1)[1].split())
+    except OSError:
+        pass
+    return set()
+
+# Flags that break ABI or hardened defaults. The agent never adds them.
+DENY_PREFIXES = (
+    "-ffast-math",
+    "-Ofast",
+    "-fno-stack",
+    "-U_FORTIFY_SOURCE",
+    "-D_FORTIFY_SOURCE=0",
+    "-fno-hardened",
+)
+
+DEFAULT_PLAN = {
+    "extra_cflags": "-O3",
+    "extra_ldflags": "-Wl,-O1,--as-needed",
+    "rustflags": "-C opt-level=3 -C lto=thin -C codegen-units=1",
+    "use_pgo": False,
+    "notes": "Default plan. No LLM was used for this package.",
+}
+
+SAFE_FLAG_RE = re.compile(r"^[A-Za-z0-9_+=,./:@%-]+$")
+
+# A C/C++/Fortran compile command in a build log. Link lines do not match.
+COMPILE_RE = re.compile(
+    r"\b(?:gcc|g\+\+|cc|c\+\+|clang|clang\+\+|gfortran)(?:-\d+(?:\.\d+)?)?\s.*-c\s+\S+"
+)
+
+# Output of dh_auto_test when it finds and runs a test runner. With no test suite it
+# prints nothing and still exits with code 0, so the agent needs this evidence.
+TEST_RUNNER_RE = re.compile(
+    r"^\s*(?:dh_auto_test:\s*)?(?:make\b.*\b(?:check|test)\b|ctest\b|ninja\b.*\btest\b|meson\s+test\b)",
+    re.M,
+)
+
+# Toolchain installed in every clean chroot. Package Build-Depends are added per run.
+BASE_TOOLS = [
+    "build-essential", "dpkg-dev", "debhelper", "fakeroot", "quilt", "ccache",
+    "mold", "lld", "cmake", "ninja-build", "meson", "pkg-config", "autoconf",
+    "automake", "libtool", "gcc", "g++", "gfortran", "clang", "rustc", "cargo",
+    "patch", "xz-utils", "ca-certificates",
+]
+
+# In an unprivileged user namespace only one uid and gid map to root. When the
+# chroot is filled with packages, postinst scripts that chown files to daemon users
+# fail with EINVAL. This small preload turns those chown failures into no-ops.
+# It is used only for rootfs setup, never for builds.
+NOCHOWN_C = r"""
+#define _GNU_SOURCE
+#include <unistd.h>
+#include <errno.h>
+#include <sys/syscall.h>
+int chown(const char *p, uid_t o, gid_t g){ long r=syscall(SYS_chown,p,o,g); if(r<0&&(errno==EINVAL||errno==EPERM)){errno=0;return 0;} return r; }
+int lchown(const char *p, uid_t o, gid_t g){ long r=syscall(SYS_lchown,p,o,g); if(r<0&&(errno==EINVAL||errno==EPERM)){errno=0;return 0;} return r; }
+int fchown(int fd, uid_t o, gid_t g){ long r=syscall(SYS_fchown,fd,o,g); if(r<0&&(errno==EINVAL||errno==EPERM)){errno=0;return 0;} return r; }
+int fchownat(int d,const char*p,uid_t o,gid_t g,int f){ long r=syscall(SYS_fchownat,d,p,o,g,f); if(r<0&&(errno==EINVAL||errno==EPERM)){errno=0;return 0;} return r; }
+"""
+
+
+def host_deb_arch() -> str:
+    """dpkg architecture name of this machine (amd64, arm64, ...)."""
+    return {
+        "x86_64": "amd64", "aarch64": "arm64", "armv7l": "armhf", "ppc64le": "ppc64el",
+        "riscv64": "riscv64", "s390x": "s390x",
+    }.get(platform.machine(), platform.machine())
+
+
+def parse_dep_specs(text: str) -> list[str]:
+    """Split a dpkg-checkbuilddeps list into packages, keeping (versions) and | groups."""
+    tokens: list[str] = []
+    buf = ""
+    depth = 0
+    for ch in text.strip():
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch.isspace() and depth == 0:
+            if buf:
+                tokens.append(buf)
+                buf = ""
+        else:
+            buf += ch
+    if buf:
+        tokens.append(buf)
+    specs: list[str] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok == "|" or (cur and cur[-1] == "|") or tok.startswith("("):
+            cur.append(tok)
+        else:
+            if cur:
+                specs.append(" ".join(cur))
+            cur = [tok]
+    if cur:
+        specs.append(" ".join(cur))
+    return specs
+
+
+def tail(text: str, size: int = 4000) -> str:
+    return text if len(text) <= size else "...\n" + text[-size:]
+
+
+def run(cmd, cwd=None, env=None, stdin_file=None, stdin_text=None):
+    """Run a command without a shell. Return (returncode, stdout, stderr)."""
+    args = [str(c) for c in cmd]
+    data = stdin_text
+    if stdin_file:
+        data = Path(stdin_file).read_text(encoding="utf-8", errors="replace")
+    try:
+        proc = subprocess.run(
+            args, cwd=str(cwd) if cwd else None, env=env, input=data, text=True, capture_output=True
+        )
+    except FileNotFoundError:
+        return 127, "", f"{args[0]}: command not found"
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def strip_fences(text: str) -> str:
+    text = text.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1] if "\n" in text else ""
+    if text.endswith("```"):
+        text = text.rsplit("```", 1)[0]
+    return text.strip()
+
+
+def sanitize_flags(raw, field: str) -> str:
+    """Keep only simple flag tokens. Drop dangerous flags and log each drop."""
+    if not isinstance(raw, str):
+        return ""
+    kept = []
+    for token in raw.split():
+        if not SAFE_FLAG_RE.match(token):
+            print(f"      [safety] drop unsafe token in {field}: {token!r}")
+        elif token.startswith(DENY_PREFIXES):
+            print(f"      [safety] drop banned flag in {field}: {token}")
+        else:
+            kept.append(token)
+    return " ".join(kept)
+
+
+def os_release_field(name: str) -> str:
+    try:
+        for line in Path("/etc/os-release").read_text().splitlines():
+            if line.startswith(name + "="):
+                return line.split("=", 1)[1].strip('"')
+    except OSError:
+        pass
+    return ""
+
+
+def host_release() -> str:
+    return os_release_field("PRETTY_NAME") or "unknown"
+
+
+class LLM:
+    """Small OpenAI-compatible chat client. Works with any provider with that API."""
+
+    def __init__(self):
+        self.key = os.environ.get("LLM_API_KEY", "")
+        self.base = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+        self.model = os.environ.get("LLM_MODEL", "gpt-4o")
+
+    def available(self) -> bool:
+        return bool(self.key)
+
+    def chat(self, system: str, user: str, max_tokens: int = 4096) -> str:
+        payload = {
+            "model": self.model,
+            "temperature": 0.1,
+            "max_tokens": max_tokens,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        }
+        return self._post(payload)["choices"][0]["message"]["content"]
+
+    def _post(self, payload: dict) -> dict:
+        req = urllib.request.Request(
+            self.base + "/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.key}"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:500]
+            if "temperature" in detail.lower() and "temperature" in payload:
+                return self._post({k: v for k, v in payload.items() if k != "temperature"})
+            raise RuntimeError(f"LLM HTTP {exc.code}: {detail}") from exc
+
+
+class CleanChroot:
+    """Clean Ubuntu chroot, entered with Linux user namespaces (works without root)."""
+
+    DEVICES = ("null", "zero", "random", "urandom", "tty", "full")
+
+    def __init__(self, root: Path, series: str, mirror: str, arch: str, state_dir: Path):
+        self.root = root
+        self.series = series
+        self.mirror = mirror.rstrip("/")
+        self.arch = arch
+        self.state_dir = state_dir
+        self.cache_dir = state_dir / "ccache"
+        self.use_preload = os.geteuid() != 0
+        self._tool_cache: dict[str, bool] = {}
+
+    def exists(self) -> bool:
+        return (self.root / "usr" / "bin" / "dpkg").exists() and (self.root / ".ryzen-chroot").exists()
+
+    @staticmethod
+    def supported() -> tuple[bool, str]:
+        """Check that user namespaces, mount and chroot work on this machine."""
+        prefix = [] if os.geteuid() == 0 else ["--user", "--map-root-user"]
+        rc, _, err = run(["unshare", *prefix, "--mount", "--pid", "--fork", "true"])
+        return rc == 0, err.strip()
+
+    def _unshare(self) -> list[str]:
+        prefix = [] if os.geteuid() == 0 else ["--user", "--map-root-user"]
+        return ["unshare", *prefix, "--mount", "--pid", "--fork"]
+
+    def _ensure_mount_points(self) -> None:
+        """Create mount target dirs in a chroot made before they existed."""
+        for d in ("dev/shm", "dev/pts", "proc", "tmp", "build", "root/.cache/ccache"):
+            (self.root / d).mkdir(parents=True, exist_ok=True)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        for d in (*self.DEVICES, "ptmx"):
+            p = self.root / "dev" / d
+            if not p.exists() and not p.is_symlink():
+                p.touch()
+
+    def run(self, cmd, env: dict | None = None, cwd: Path | None = None,
+            bind: Path | None = None, preload: bool = False, readonly: bool = False,
+            stdin_text: str | None = None) -> tuple[int, str, str]:
+        """Run cmd in the chroot. cwd and bind are host paths; bind dir is /build inside.
+
+        With readonly=True the root filesystem is remounted read-only. Only /build
+        (the bind mount), the ccache bind and a fresh tmpfs on /tmp are writable.
+        """
+        if readonly:
+            self._ensure_mount_points()
+        base_env = {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": "/root", "LANG": "C.UTF-8", "DEBIAN_FRONTEND": "noninteractive",
+        }
+        base_env.update(env or {})
+        if preload:
+            base_env["LD_PRELOAD"] = "/tmp/nochown.so"
+        inner = "exec " + shlex.join([str(c) for c in cmd])
+        if cwd is not None:
+            if bind is None:
+                raise ValueError("cwd inside the chroot needs bind")
+            rel = Path(cwd).resolve().relative_to(Path(bind).resolve())
+            inside = "/build" + ("/" + str(rel) if str(rel) != "." else "")
+            inner = f"cd {shlex.quote(inside)} && {inner}"
+        env_args = " ".join(shlex.quote(f"{k}={v}") for k, v in base_env.items())
+        script = ["set -e", "mount --make-rprivate /"]
+        if readonly:
+            script += ["mount --bind \"$ROOT\" \"$ROOT\"", "mount -o remount,bind,ro \"$ROOT\""]
+        script += [
+            *[f"mount --bind /dev/{d} \"$ROOT/dev/{d}\"" for d in self.DEVICES],
+            "mount -t tmpfs -o mode=1777 tmpfs \"$ROOT/dev/shm\"",
+            "mount -t devpts -o newinstance,ptmxmode=0666 devpts \"$ROOT/dev/pts\"",
+            "mount --bind \"$ROOT/dev/pts/ptmx\" \"$ROOT/dev/ptmx\"",
+            "mount -t proc proc \"$ROOT/proc\"",
+        ]
+        if readonly:
+            script += [
+                "mount -t tmpfs -o mode=1777 tmpfs \"$ROOT/tmp\"",
+                f"mount --bind {shlex.quote(str(self.cache_dir))} \"$ROOT/root/.cache/ccache\"",
+            ]
+        if bind is not None:
+            script.append(f"mount --bind {shlex.quote(str(Path(bind).resolve()))} \"$ROOT/build\"")
+        script.append(f"exec chroot \"$ROOT\" /usr/bin/env -i {env_args} /bin/sh -c {shlex.quote(inner)}")
+        body = "ROOT=" + shlex.quote(str(self.root)) + "\n" + "\n".join(script)
+        return run(self._unshare() + ["sh", "-c", body], stdin_text=stdin_text)
+
+    def apt(self, *args: str) -> list[str]:
+        return ["apt-get", "-o", "APT::Sandbox::User=root", *args]
+
+    def has_tool(self, name: str) -> bool:
+        if name not in self._tool_cache:
+            rc, out, _ = self.run(["sh", "-c", f"command -v {shlex.quote(name)}"])
+            self._tool_cache[name] = rc == 0 and out.strip() != ""
+        return self._tool_cache[name]
+
+    def _base_image_url(self) -> str:
+        if not self.series:
+            raise RuntimeError(
+                "Cannot find the Ubuntu release name in /etc/os-release. Use --sysroot with a ready chroot, or --sandbox host."
+            )
+        base = f"https://cdimage.ubuntu.com/ubuntu-base/releases/{self.series}/release/"
+        try:
+            with urllib.request.urlopen(base, timeout=60) as resp:
+                html = resp.read().decode("utf-8", "replace")
+        except (urllib.error.URLError, OSError) as exc:
+            raise RuntimeError(
+                f"Could not list {base}: {exc}. Use --sysroot with a ready chroot, or --sandbox host."
+            ) from exc
+        names = set(re.findall(
+            r"ubuntu-base-[0-9][^\"'<> ]*-base-" + re.escape(self.arch) + r"\.tar\.gz", html
+        ))
+        if not names:
+            raise RuntimeError(
+                f"No Ubuntu base image for {self.series}/{self.arch} at {base}. "
+                "Use --sysroot with a ready chroot, or --sandbox host."
+            )
+        latest = max(names, key=lambda n: tuple(int(x) for x in re.findall(r"\d+", n)))
+        return base + latest
+
+    def _write_config(self) -> None:
+        apt_dir = self.root / "etc" / "apt"
+        (apt_dir / "sources.list.d" / "ubuntu.sources").unlink(missing_ok=True)
+        security = "http://security.ubuntu.com/ubuntu" if "archive.ubuntu.com" in self.mirror else self.mirror
+        lines = []
+        for kind in ("deb", "deb-src"):
+            for base, dist in ((self.mirror, self.series), (self.mirror, self.series + "-updates"),
+                               (security, self.series + "-security")):
+                lines.append(f"{kind} {base} {dist} main universe restricted multiverse")
+        (apt_dir / "sources.list").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        dst = self.root / "etc" / "resolv.conf"
+        try:
+            if dst.is_symlink():
+                dst.unlink()
+            shutil.copyfile("/etc/resolv.conf", dst)
+        except OSError:
+            pass
+        hosts = self.root / "etc" / "hosts"
+        try:
+            text = hosts.read_text(encoding="utf-8", errors="replace") if hosts.is_file() else ""
+            if "localhost" not in text:
+                hosts.write_text(
+                    "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n" + text, encoding="utf-8"
+                )
+        except OSError:
+            pass
+
+    def _build_preload(self) -> None:
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if not cc:
+            raise RuntimeError(
+                "Clean chroot setup needs a C compiler on the host in this mode "
+                "(no newuidmap). Run as root, install gcc, or use --sandbox host."
+            )
+        src = self.state_dir / "nochown.c"
+        so = self.root / "tmp" / "nochown.so"
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_text(NOCHOWN_C, encoding="utf-8")
+        rc, out, err = run([cc, "-shared", "-fPIC", "-O2", "-o", str(so), str(src)])
+        if rc != 0:
+            raise RuntimeError("Could not build the chroot setup helper: " + tail(err or out, 600))
+
+    def bootstrap(self, say=print) -> bool:
+        """Create and fill the chroot if it does not exist. Return True when created."""
+        if self.exists():
+            return False
+        url = self._base_image_url()
+        say(f"      Creating clean chroot at {self.root} ...")
+        say(f"      Downloading {url.rsplit('/', 1)[-1]} ...")
+        self.root.parent.mkdir(parents=True, exist_ok=True)
+        tarball = self.root.parent / f".ubuntu-base-{self.series}-{self.arch}.tar.gz"
+        try:
+            with urllib.request.urlopen(url, timeout=180) as resp, open(tarball, "wb") as fh:
+                shutil.copyfileobj(resp, fh)
+        except (urllib.error.URLError, OSError) as exc:
+            raise RuntimeError(f"Could not download the Ubuntu base image: {exc}") from exc
+        if self.root.exists():
+            shutil.rmtree(self.root)
+        self.root.mkdir(parents=True)
+        rc, out, err = run(["tar", "-xzf", str(tarball), "-C", str(self.root)])
+        tarball.unlink(missing_ok=True)
+        if rc != 0:
+            raise RuntimeError("Could not extract the Ubuntu base image: " + tail(err or out, 800))
+        self._write_config()
+        for d in self.DEVICES:
+            p = self.root / "dev" / d
+            if p.exists() or p.is_symlink():
+                p.unlink()
+            p.touch()
+        for d in ("dev/shm", "dev/pts", "build", "proc", "tmp"):
+            (self.root / d).mkdir(parents=True, exist_ok=True)
+        ptmx = self.root / "dev" / "ptmx"
+        if ptmx.exists() or ptmx.is_symlink():
+            ptmx.unlink()
+        ptmx.touch()
+        os.chmod(self.root / "tmp", 0o1777)
+        if self.use_preload:
+            self._build_preload()
+        rc, out, err = self.run(self.apt("update"), preload=self.use_preload)
+        if rc != 0:
+            raise RuntimeError("apt-get update failed in the chroot:\n" + tail(err or out, 1500))
+        say("      Installing the build toolchain in the chroot (takes a few minutes) ...")
+        rc, out, err = self.run(
+            self.apt("install", "-y", "--no-install-recommends", "--no-install-suggests", *BASE_TOOLS),
+            preload=self.use_preload,
+        )
+        if rc != 0:
+            raise RuntimeError("Installing the build toolchain in the chroot failed:\n" + tail(err or out, 2000))
+        (self.root / ".ryzen-chroot").write_text(
+            json.dumps({"series": self.series, "arch": self.arch, "mirror": self.mirror}) + "\n", encoding="utf-8"
+        )
+        say("      Clean chroot ready.")
+        return True
+
+    def apt_satisfy(self, specs: list[str]) -> None:
+        rc, out, err = self.run(self.apt("update"), preload=self.use_preload)
+        if rc != 0:
+            raise RuntimeError("apt-get update failed in the chroot:\n" + tail(err or out, 1500))
+        rc, out, err = self.run(
+            self.apt("satisfy", "-y", "--no-install-recommends", "--no-install-suggests", *specs),
+            preload=self.use_preload,
+        )
+        if rc != 0:
+            raise RuntimeError("Could not install Build-Depends in the chroot:\n" + tail(err or out, 2000))
+
+
+class DebianOptimizerAgent:
+    def __init__(self, args: argparse.Namespace):
+        self.args = args
+        self.pkg = args.package
+        self.arch = args.arch
+        self.host = host_release()
+        self.series = os_release_field("VERSION_CODENAME")
+        self.work = Path(args.work_dir).resolve()
+        self.pkg_work = self.work / self.pkg
+        self.pkg_dir: Path | None = None
+        self.plan = dict(DEFAULT_PLAN)
+        self.llm = LLM()
+        self.linker_flag = ""
+        self.success_log: Path | None = None
+        self.extract_dir: Path | None = None
+        self.state: dict = {
+            "package": self.pkg,
+            "arch": self.arch,
+            "host": self.host,
+            "tuned": None,
+            "stages": {},
+        }
+        self.chroot: CleanChroot | None = None
+        if args.sandbox == "chroot":
+            root = Path(args.sysroot).resolve() if args.sysroot else self.work / "sysroot" / f"{self.series or 'ubuntu'}-{host_deb_arch()}"
+            self.chroot = CleanChroot(root, self.series, args.mirror, host_deb_arch(), self.work / "sandbox")
+            self.state["sandbox"] = {"type": "chroot", "root": str(root), "series": self.series, "mirror": args.mirror}
+        else:
+            self.state["sandbox"] = {"type": "host"}
+
+    # --- helpers -----------------------------------------------------------
+    def save_state(self) -> None:
+        self.pkg_work.mkdir(parents=True, exist_ok=True)
+        (self.pkg_work / "state.json").write_text(
+            json.dumps(self.state, indent=2) + "\n", encoding="utf-8"
+        )
+
+    def system_path(self) -> str:
+        return os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+
+    def clean_env(self) -> dict[str, str]:
+        """Minimal environment for commands inside the clean chroot."""
+        return {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": "/root", "LANG": "C.UTF-8", "DEBIAN_FRONTEND": "noninteractive",
+        }
+
+    def build_vars(self, extra_cflags: str = "", extra_ldflags: str = "") -> dict[str, str]:
+        arch = self.arch
+        # -frecord-gcc-switches makes the compiler store its flags in .GCC.command.line,
+        # so check_flags() can read them back from the binary.
+        flags = f"-march={arch} -mtune={arch} -frecord-gcc-switches {self.plan['extra_cflags']} {extra_cflags}"
+        ldflags = f"{self.linker_flag} {self.plan['extra_ldflags']} {extra_ldflags}"
+        jobs = str(self.args.jobs or os.cpu_count() or 1)
+        return {
+            "DEB_CFLAGS_APPEND": " ".join(flags.split()),
+            "DEB_CXXFLAGS_APPEND": " ".join(flags.split()),
+            "DEB_FFLAGS_APPEND": f"-march={arch} -O3",
+            "DEB_LDFLAGS_APPEND": " ".join(ldflags.split()),
+            "RUSTFLAGS": f"-C target-cpu={arch} {self.plan['rustflags']}".strip(),
+            "DEB_BUILD_OPTIONS": f"parallel={jobs}" + (" nocheck" if self.args.no_check else ""),
+        }
+
+    def build_env(self, extra_cflags: str = "", extra_ldflags: str = "") -> dict[str, str]:
+        if self.chroot:
+            env = self.clean_env()
+            if self.chroot.has_tool("ccache"):
+                env["CC"] = "ccache gcc"
+                env["CXX"] = "ccache g++"
+        else:
+            env = os.environ.copy()
+            if shutil.which("ccache"):
+                env.setdefault("CC", "ccache gcc")
+                env.setdefault("CXX", "ccache g++")
+        env.update(self.build_vars(extra_cflags, extra_ldflags))
+        return env
+
+    def detect_linker(self) -> None:
+        for linker in ("mold", "lld"):
+            have = self.chroot.has_tool(linker) if self.chroot else bool(shutil.which(linker))
+            if have:
+                self.linker_flag = f"-fuse-ld={linker}"
+                print(f"      Linker: {linker}")
+                return
+        print("      Linker: default (mold and lld are not installed)")
+
+    def chroot_path(self, path: Path) -> str:
+        """Map a host path under pkg_work to its path inside the chroot."""
+        rel = Path(path).resolve().relative_to(self.pkg_work.resolve())
+        return "/build" + ("/" + str(rel) if str(rel) != "." else "")
+
+    def install_build_deps(self) -> None:
+        """Check Build-Depends in the clean chroot and install what is missing."""
+        if not self.chroot:
+            return
+        rc, out, err = self.chroot.run(
+            ["dpkg-checkbuilddeps"], env=self.clean_env(), cwd=self.pkg_dir, bind=self.pkg_work
+        )
+        if rc == 0:
+            print("      Build-Depends: all met in the clean chroot.")
+            self.state["stages"]["build_deps"] = {"ok": True, "installed": []}
+            return
+        match = re.search(r"Unmet build dependencies:\s*(.+)", out + "\n" + err)
+        if not match:
+            raise RuntimeError("dpkg-checkbuilddeps failed in the chroot:\n" + tail(err or out, 1500))
+        specs = parse_dep_specs(match.group(1))
+        print(f"      Installing Build-Depends in the chroot: {' '.join(specs)}")
+        self.chroot.apt_satisfy(specs)
+        rc, out, err = self.chroot.run(
+            ["dpkg-checkbuilddeps"], env=self.clean_env(), cwd=self.pkg_dir, bind=self.pkg_work
+        )
+        if rc != 0:
+            raise RuntimeError("Build-Depends are still not met in the chroot:\n" + tail(err or out, 1500))
+        self.state["stages"]["build_deps"] = {"ok": True, "installed": specs}
+
+    # --- stage 1: fetch ----------------------------------------------------
+    def fetch_source(self) -> None:
+        print(f"[1/7] Fetching source for {self.pkg}...")
+        if self.pkg_work.exists():
+            shutil.rmtree(self.pkg_work)
+        self.pkg_work.mkdir(parents=True)
+        rc, out, err = run(["apt-get", "source", self.pkg], cwd=self.pkg_work)
+        if rc != 0:
+            raise RuntimeError(
+                "apt-get source failed. Check that deb-src lines exist in APT sources and "
+                f"that the name is a source package.\n{tail(err or out, 1500)}"
+            )
+        found = [
+            d for d in self.pkg_work.iterdir()
+            if d.is_dir() and (d / "debian" / "control").is_file()
+        ]
+        if not found:
+            raise RuntimeError(f"No source directory with debian/control in {self.pkg_work}")
+        self.pkg_dir = found[0]
+        self.state["stages"]["fetch"] = {"dir": str(self.pkg_dir)}
+        print(f"      Source: {self.pkg_dir}")
+        print(f"      Host: {self.host}")
+
+    # --- stage 2: plan -----------------------------------------------------
+    def read_deb_file(self, name: str, size: int) -> str:
+        path = self.pkg_dir / "debian" / name
+        return tail(path.read_text(errors="replace"), size) if path.is_file() else ""
+
+    def make_plan(self) -> None:
+        print("[2/7] Making the optimization plan...")
+        if self.args.default_flags:
+            print("      Using the default flags (--default-flags).")
+        elif not self.llm.available():
+            raise RuntimeError("LLM_API_KEY is not set. Set it, or run with --default-flags.")
+        else:
+            prompt = f"""Package: {self.pkg}
+Target CPU: AMD Ryzen, -march={self.arch} ({ARCHES[self.arch]})
+Build host: {self.host}
+
+debian/changelog (top):
+{self.read_deb_file("changelog", 1500)}
+
+debian/control:
+{self.read_deb_file("control", 3000)}
+
+debian/rules:
+{self.read_deb_file("rules", 4000)}
+
+Return one JSON object with exactly these keys:
+  "extra_cflags": extra C/C++ flags that are safe for this package (string)
+  "extra_ldflags": extra linker flags (string)
+  "rustflags": extra Rust flags without -C target-cpu (string)
+  "use_pgo": true only for runtimes or interpreters where profile-guided optimization pays off (boolean)
+  "notes": short reason (string)
+Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no quotes or shell characters. Reply with JSON only."""
+            try:
+                raw = self.llm.chat(
+                    "You are a senior Debian package maintainer and compiler engineer.", prompt
+                )
+                data = json.loads(strip_fences(raw))
+                self.plan = {
+                    "extra_cflags": sanitize_flags(data.get("extra_cflags", ""), "extra_cflags"),
+                    "extra_ldflags": sanitize_flags(data.get("extra_ldflags", ""), "extra_ldflags"),
+                    "rustflags": sanitize_flags(data.get("rustflags", ""), "rustflags"),
+                    "use_pgo": bool(data.get("use_pgo", False)),
+                    "notes": str(data.get("notes", ""))[:500],
+                }
+            except (RuntimeError, ValueError) as exc:
+                print(f"      LLM plan failed ({exc}). Using the default flags.")
+        print(f"      CFLAGS += {self.plan['extra_cflags']}")
+        print(f"      LDFLAGS += {self.plan['extra_ldflags']}")
+        print(f"      Note: {self.plan['notes']}")
+        if self.plan["use_pgo"] and not self.args.pgo_workload:
+            print("      The plan suggests PGO. Add --pgo-workload CMD to use it.")
+        self.state["stages"]["plan"] = self.plan
+        (self.pkg_work / "plan.json").write_text(json.dumps(self.plan, indent=2) + "\n", encoding="utf-8")
+        self.detect_linker()
+
+    # --- stage 3: CVEs -----------------------------------------------------
+    def source_version(self) -> str:
+        try:
+            first = (self.pkg_dir / "debian" / "changelog").read_text(errors="replace").splitlines()[0]
+            match = re.match(r"^\S+ \(([^)]+)\)", first)
+            if match:
+                return match.group(1)
+        except (OSError, IndexError):
+            pass
+        return "0"
+
+    def check_cves(self) -> None:
+        print("[3/7] Fetching official security patches for open CVEs...")
+        version = self.source_version()
+        self.state["stages"]["cves_version"] = version
+        local = []
+        if self.args.cve_patch_dir:
+            print(f"      Applying local patches from {self.args.cve_patch_dir}...")
+            local = cve_patch.apply_patch_dir(self.pkg_dir, Path(self.args.cve_patch_dir))
+            for name, ok, msg in local:
+                print(f"      {'applied' if ok else 'SKIPPED'} {name}: {msg}")
+            self.state["stages"]["local_cve_patches"] = [
+                {"name": n, "applied": ok, "message": m} for n, ok, m in local
+            ]
+        try:
+            results = cve_patch.auto_patch(
+                self.pkg_dir, self.pkg, version, self.series, self.work / "cve-cache",
+                say=lambda line: print(f"      {line}"),
+            )
+        except OSError as exc:
+            print(f"      CVE stage skipped: {exc}")
+            results = []
+        for item in results:
+            if item["status"] == "applied":
+                print(f"      {item['cve']}: applied patch from {item['source']}")
+            elif item["status"] == "already-applied":
+                print(f"      {item['cve']}: already fixed in the source tree ({item['source']})")
+            elif item["status"] == "conflict":
+                print(f"      {item['cve']}: official patch does not apply cleanly to {version}; skipped")
+            else:
+                fixed = item["fixed_version"]
+                hint = f"fixed in {fixed}" if fixed else "no fixed version yet"
+                print(f"      {item['cve']}: no official patch found ({hint})")
+        self.state["stages"]["cves"] = [
+            {k: item[k] for k in ("cve", "status", "source", "patches", "fixed_version")}
+            for item in results
+        ]
+        official_applied = [item["cve"] for item in results if item["status"] == "applied"]
+        local_applied = [name for name, ok, _ in local if ok]
+        applied = official_applied + local_applied
+        self.state["cve_patched"] = bool(applied)
+        self.state["stages"]["cve_gate"] = {"applied": applied}
+        if applied:
+            print(f"      CVE PATCHES APPLIED: {', '.join(applied)}")
+            print(
+                "      This build is patched, not clean. It counts as a success only when "
+                "the test suite passes on this tree."
+            )
+        else:
+            print("      No CVE patch applied to the source tree.")
+        self.save_state()
+
+    # --- stage 4: build ----------------------------------------------------
+    def build(self, env: dict[str, str], attempt: int) -> tuple[bool, str]:
+        log = self.pkg_work / f"build-{attempt}.log"
+        if self.chroot:
+            rc, out, err = self.chroot.run(
+                ["dpkg-buildpackage", "-us", "-uc", "-b"], env=env, cwd=self.pkg_dir,
+                bind=self.pkg_work, readonly=True,
+            )
+        else:
+            rc, out, err = run(["dpkg-buildpackage", "-us", "-uc", "-b"], cwd=self.pkg_dir, env=env)
+        log.write_text(out + "\n" + err, encoding="utf-8")
+        if rc != 0:
+            print(f"      Build log: {log}")
+        else:
+            self.success_log = log
+        return rc == 0, out + "\n" + err
+
+    @staticmethod
+    def _diff_path_problem(path: str) -> str | None:
+        """Check one path from a diff header. Return an error text, or None."""
+        if path == "/dev/null":
+            return None
+        rel = path[2:] if path.startswith(("a/", "b/")) else path
+        parts = Path(rel).parts
+        if rel.startswith("/") or ".." in parts or rel in ("", "."):
+            return f"unsafe path in diff: {path}"
+        if rel == "debian/changelog" or ".git" in parts:
+            return f"diff touches a protected file: {path}"
+        return None
+
+    def valid_diff(self, diff: str) -> str | None:
+        """Return an error text when the diff is not safe to apply."""
+        if "+++ " not in diff:
+            return "no unified diff headers found"
+        for line in diff.splitlines():
+            if line.startswith(("--- ", "+++ ")):
+                path = line[4:].split("\t")[0].strip()
+                problem = self._diff_path_problem(path)
+                if problem:
+                    return problem
+            elif line.startswith("diff --git "):
+                tokens = line[len("diff --git "):].split(" ")
+                if len(tokens) != 2 or not tokens[0].startswith("a/") or not tokens[1].startswith("b/"):
+                    return f"unsupported diff --git header: {line[:80]}"
+                for path in tokens:
+                    problem = self._diff_path_problem(path)
+                    if problem:
+                        return problem
+            elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ", "similarity index ")):
+                return f"unsupported diff header: {line[:80]}"
+            elif line.startswith(("new file mode 120000", "new mode 120000")):
+                return "diff creates a symlink"
+        return None
+
+    def repair(self, attempt: int, build_output: str) -> bool:
+        if not self.llm.available():
+            print("      LLM_API_KEY is not set. Cannot repair the build.")
+            return False
+        prompt = f"""The package `{self.pkg}` failed to build with GCC 15 / LLVM 22 / Rust 1.97 on {self.host}.
+Extra compiler flags: {self.plan['extra_cflags']}
+Linker flags: {self.linker_flag} {self.plan['extra_ldflags']}
+Build options: DEB_BUILD_OPTIONS={self.build_env()['DEB_BUILD_OPTIONS']}
+
+Last part of the build output:
+{tail(build_output, 6000)}
+
+Return one unified diff (usable with `patch -p1` from the source root) that fixes the error.
+Prefer a small change to the source or to debian/rules. Do not touch debian/changelog.
+Reply with the diff only."""
+        try:
+            diff = strip_fences(
+                self.llm.chat(
+                    "You are an expert C/C++/Rust/Fortran systems programmer who fixes Debian build failures.",
+                    prompt,
+                )
+            )
+        except RuntimeError as exc:
+            print(f"      LLM repair call failed: {exc}")
+            return False
+        problem = self.valid_diff(diff)
+        if problem:
+            print(f"      Rejected the LLM diff: {problem}")
+            return False
+        if not self.args.unattended:
+            print(f"      LLM repair patch for build attempt {attempt}:")
+            print("      " + "-" * 62)
+            for line in diff.splitlines():
+                print("      " + line)
+            print("      " + "-" * 62)
+            try:
+                answer = input("      Apply this patch? [y/N] ")
+            except EOFError:
+                answer = ""
+                print()
+            if answer.strip().lower() not in ("y", "yes"):
+                print(
+                    "      Repair patch not applied. Rerun with --unattended to apply LLM "
+                    "patches without asking."
+                )
+                return False
+        else:
+            print(f"      --unattended: applying LLM repair patch for attempt {attempt}.")
+        patch_file = self.pkg_work / f"ai_fix_{attempt}.patch"
+        patch_file.write_text(diff + "\n", encoding="utf-8")
+        if self.chroot:
+            # Apply inside the sandbox. The root filesystem is read-only and only
+            # the source tree (bound at /build) is writable.
+            rc, out, err = self.chroot.run(
+                ["patch", "-p1", "--forward"], env=self.clean_env(), cwd=self.pkg_dir,
+                bind=self.pkg_dir, readonly=True, stdin_text=diff + "\n",
+            )
+        else:
+            rc, out, err = run(["patch", "-p1", "--forward"], cwd=self.pkg_dir, stdin_file=patch_file)
+        if rc != 0:
+            print(f"      Patch did not apply: {tail(err or out, 500)}")
+            print(f"      Check the patch by hand: {patch_file}")
+            return False
+        print(f"      Applied repair patch {patch_file.name}. Review it before you keep it.")
+        return True
+
+    def build_with_repair(self) -> None:
+        print(f"[4/7] Building with -march={self.arch}...")
+        self.install_build_deps()
+        env = self.build_env()
+        attempts = 1 + max(0, self.args.max_retries)
+        for attempt in range(1, attempts + 1):
+            print(f"      Build attempt {attempt}/{attempts}...")
+            ok, output = self.build(env, attempt)
+            if ok:
+                print("      Build passed.")
+                self.state["stages"]["build"] = {"ok": True, "attempts": attempt}
+                return
+            print("      Build failed.")
+            if attempt == attempts or not self.repair(attempt, output):
+                self.state["stages"]["build"] = {"ok": False, "attempts": attempt}
+                self.save_state()
+                raise RuntimeError("Build failed. See the log files in " + str(self.pkg_work))
+
+    def clean_tree(self) -> None:
+        if self.chroot:
+            self.chroot.run(["fakeroot", "debian/rules", "clean"], env=self.clean_env(), cwd=self.pkg_dir, bind=self.pkg_work, readonly=True)
+            return
+        cmd = ["fakeroot", "debian/rules", "clean"] if shutil.which("fakeroot") else ["debian/rules", "clean"]
+        run(cmd, cwd=self.pkg_dir)
+
+    def extract_debs(self, out_dir: Path) -> Path:
+        """Extract all built .deb files into out_dir and return out_dir."""
+        debs = sorted(self.pkg_work.glob("*.deb"))
+        if not debs:
+            raise RuntimeError(f"No .deb files found in {self.pkg_work}")
+        if out_dir.exists():
+            shutil.rmtree(out_dir)
+        out_dir.mkdir(parents=True)
+        for deb in debs:
+            rc, out, err = run(["dpkg-deb", "-x", deb, out_dir], cwd=self.pkg_work)
+            if rc != 0:
+                raise RuntimeError(f"dpkg-deb -x failed for {deb.name}: {tail(err or out, 500)}")
+        return out_dir
+
+    def build_pgo(self) -> None:
+        """Two-pass PGO. Fall back to a normal build on any problem."""
+        self.install_build_deps()
+        profile_dir = self.pkg_work / "pgo-data"
+        profile_dir.mkdir(exist_ok=True)
+        pdir = self.chroot_path(profile_dir) if self.chroot else str(profile_dir)
+        gen = f"-fprofile-generate={pdir}"
+        print(f"[4/7] PGO pass 1 (generate profiles), -march={self.arch}...")
+        ok, _ = self.build(self.build_env(gen, gen), 1)
+        if ok:
+            try:
+                bins = self.extract_debs(self.pkg_work / "pgo-extracted")
+                print(f"      Running workload: {self.args.pgo_workload}")
+                if self.chroot:
+                    env = self.clean_env()
+                    env["PATH"] = "/build/pgo-extracted/usr/bin:/build/pgo-extracted/bin:" + env["PATH"]
+                    rc, out, err = self.chroot.run(
+                        ["/bin/sh", "-c", self.args.pgo_workload], env=env, cwd=self.pkg_dir,
+                        bind=self.pkg_work, readonly=True,
+                    )
+                else:
+                    env = os.environ.copy()
+                    env["PATH"] = f"{bins / 'usr' / 'bin'}:{bins / 'bin'}:{self.system_path()}"
+                    rc, out, err = run(["/bin/sh", "-c", self.args.pgo_workload], cwd=self.pkg_dir, env=env)
+                (self.pkg_work / "pgo-workload.log").write_text(out + "\n" + err, encoding="utf-8")
+                ok = rc == 0
+                if not ok:
+                    print(f"      Workload failed. See {self.pkg_work / 'pgo-workload.log'}")
+            except RuntimeError as exc:
+                print(f"      {exc}")
+                ok = False
+        if ok:
+            self.clean_tree()
+            # Configure tests (conftest) run again in pass 2 and reuse pass-1
+            # profile files that do not match their source. GCC makes that a
+            # hard error by default, so make a mismatch a warning.
+            use = f"-fprofile-use={pdir} -fprofile-correction -Wno-error=coverage-mismatch"
+            print("[4/7] PGO pass 2 (use profiles)...")
+            ok, _ = self.build(self.build_env(use, use), 2)
+        if ok:
+            print("      PGO build passed.")
+            self.state["stages"]["build"] = {"ok": True, "pgo": True}
+            return
+        print("      PGO failed. Falling back to a normal build.")
+        self.clean_tree()
+        self.build_with_repair()
+
+    # --- stage 5: tests ------------------------------------------------------
+    @staticmethod
+    def makefile_targets(path: Path) -> set[str]:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return set()
+        return set(re.findall(r"^([A-Za-z0-9_.-]+)[ \t]*:(?!=)", text, re.M))
+
+    def detect_test_suite(self) -> tuple[list[str], Path] | None:
+        """Find an in-tree test hook in the source tree or a dh build dir (obj-*)."""
+        dirs = [self.pkg_dir] + [
+            d for d in sorted(self.pkg_dir.iterdir()) if d.is_dir() and d.name.startswith("obj-")
+        ]
+        for directory in dirs:
+            targets = self.makefile_targets(directory / "Makefile")
+            if "check" in targets:
+                return ["make", "check"], directory
+            if "test" in targets:
+                return ["make", "test"], directory
+            if (directory / "CTestTestfile.cmake").is_file():
+                return ["ctest", "--output-on-failure"], directory
+            if (directory / "meson-info" / "intro-tests.json").is_file():
+                return ["meson", "test", "--print-errorlogs"], directory
+        return None
+
+    def run_tests(self) -> None:
+        print("[5/7] Running the package's test suite on the tuned build...")
+        if self.args.test_cmd:
+            cmd, cwd = shlex.split(self.args.test_cmd), self.pkg_dir
+            check_output = False
+        else:
+            detected = self.detect_test_suite()
+            if detected is not None:
+                (cmd, cwd), check_output = detected, False
+            else:
+                # No in-tree hook (for example an override_dh_auto_test). Run
+                # dh_auto_test in the built tree. It prints the test command it runs
+                # (for example "make -j2 check"), so check that a runner was found.
+                cmd, cwd, check_output = ["dh_auto_test"], self.pkg_dir, True
+        print(f"      Command: {' '.join(shlex.quote(c) for c in cmd)}  in {cwd}")
+        env = self.clean_env() if self.chroot else os.environ.copy()
+        env["DEB_BUILD_OPTIONS"] = self.build_env()["DEB_BUILD_OPTIONS"].replace(" nocheck", "").strip()
+        log = self.pkg_work / "tests.log"
+        if self.chroot:
+            rc, out, err = self.chroot.run(cmd, env=env, cwd=cwd, bind=self.pkg_work, readonly=True)
+        else:
+            rc, out, err = run(cmd, cwd=cwd, env=env)
+        log.write_text(out + "\n" + err, encoding="utf-8")
+        if rc != 0:
+            print(f"      Tests FAILED (exit code {rc}). Log: {log}")
+            self.state["stages"]["tests"] = {
+                "ok": False,
+                "command": cmd,
+                "directory": str(cwd),
+                "exit_code": rc,
+                "log": str(log),
+            }
+            self.save_state()
+            raise RuntimeError(f"Tests failed on the tuned build. Log: {log}")
+        if check_output and not TEST_RUNNER_RE.search(out + "\n" + err):
+            print("      dh_auto_test ran no test command (no test suite found).")
+            self.state["stages"]["tests"] = {
+                "ok": False,
+                "reason": "no test suite found",
+                "command": cmd,
+                "directory": str(cwd),
+                "log": str(log),
+            }
+            self.save_state()
+            raise RuntimeError(
+                "No test suite found for this package, so the tuned build cannot be accepted. "
+                "Add --test-cmd CMD to run the package's own test suite."
+            )
+        print("      Tests passed.")
+        self.state["stages"]["tests"] = {
+            "ok": True,
+            "command": cmd,
+            "directory": str(cwd),
+            "log": str(log),
+        }
+
+    # --- stage 6: flag check, artifacts ---------------------------
+    # --- stage 7: benchmark ----------------------------------------
+    def scan_binaries(self, root: Path, arch_re: re.Pattern, max_files: int = 400) -> tuple[int, int]:
+        """Count ELF files with switch records, and how many record -march=<arch>."""
+        total = hits = checked = 0
+        for path in sorted(root.rglob("*")):
+            if checked >= max_files:
+                break
+            if not path.is_file() or path.is_symlink():
+                continue
+            try:
+                with open(path, "rb") as fh:
+                    if fh.read(4) != b"\x7fELF":
+                        continue
+            except OSError:
+                continue
+            checked += 1
+            rc, out, _ = run(["readelf", "-p", ".GCC.command.line", str(path)])
+            if rc != 0 or "String dump of section" not in out:
+                continue
+            total += 1
+            if arch_re.search(out):
+                hits += 1
+        return total, hits
+
+    def arch_pattern(self) -> tuple[re.Pattern, str]:
+        """Regex and display text for -march=<arch>.
+
+        For native, GCC records the resolved arch (e.g. znver2), so accept both.
+        """
+        names = {self.arch}
+        if self.arch == "native":
+            probe = ["gcc", "-march=native", "-Q", "--help=target"]
+            rc, out, _ = self.chroot.run(probe) if self.chroot else run(probe)
+            match = re.search(r"^\s*-march=\s+(\S+)", out, re.M)
+            if rc == 0 and match:
+                names.add(match.group(1))
+        pattern = re.compile(r"-march=(?:" + "|".join(sorted(map(re.escape, names))) + r")(?![A-Za-z0-9])")
+        label = " or ".join(f"-march={n}" for n in sorted(names))
+        return pattern, label
+
+    def check_flags(self) -> None:
+        print("[6/7] Checking built .deb files and Ryzen flags...")
+        debs = sorted(self.pkg_work.glob("*.deb"))
+        self.extract_dir = self.extract_debs(self.pkg_work / "extracted")
+        for deb in debs:
+            print(f"      {deb.name}")
+        self.state["stages"]["artifacts"] = [d.name for d in debs]
+
+        arch_re, flag_label = self.arch_pattern()
+        log_text = ""
+        if self.success_log and self.success_log.exists():
+            log_text = self.success_log.read_text(encoding="utf-8", errors="replace")
+        lines = log_text.splitlines()
+        log_hits = sum(1 for line in lines if arch_re.search(line))
+        compile_lines = [line for line in lines if COMPILE_RE.search(line)]
+        compile_with = sum(1 for line in compile_lines if arch_re.search(line))
+        bin_total, bin_hits = self.scan_binaries(self.extract_dir, arch_re)
+
+        if bin_hits:
+            status = "tuned"
+            reason = f"{bin_hits} of {bin_total} binaries with switch records contain {flag_label}"
+        elif bin_total:
+            status = "not-tuned"
+            reason = f"binaries record compiler switches, but none contains {flag_label}"
+        elif compile_lines:
+            if compile_with:
+                status = "tuned"
+                reason = f"{compile_with} of {len(compile_lines)} compile commands in the build log contain {flag_label}"
+            else:
+                status = "not-tuned"
+                reason = f"none of the {len(compile_lines)} compile commands in the build log contains {flag_label}"
+        elif log_hits:
+            status = "tuned"
+            reason = f"{log_hits} build log lines contain {flag_label}"
+        else:
+            status = "unknown"
+            reason = "no compiler command lines in the build log and no switch records in the binaries"
+
+        self.state["tuned"] = status == "tuned"
+        self.state["stages"]["flags"] = {
+            "status": status,
+            "arch": self.arch,
+            "reason": reason,
+            "log_flag_lines": log_hits,
+            "log_compile_lines": len(compile_lines),
+            "log_compile_with_flag": compile_with,
+            "binary_switch_records": bin_total,
+            "binary_with_flag": bin_hits,
+        }
+        label = {"tuned": "TUNED", "not-tuned": "NOT TUNED", "unknown": "NOT VERIFIED"}[status]
+        print(f"      Ryzen flags: {label} ({reason})")
+        if status == "not-tuned":
+            print("      The package ignores DEB_*_APPEND. Check its debian/rules.")
+        elif status == "unknown":
+            print("      No evidence found. Check the build log and the package's build system.")
+
+    def benchmark(self) -> None:
+        if self.extract_dir is None:
+            self.check_flags()
+        extract_dir = self.extract_dir
+        cmd = self.args.benchmark_cmd
+        if not cmd:
+            print("[7/7] No --benchmark-cmd given. Skipping the benchmark.")
+            return
+        if not shutil.which("hyperfine"):
+            print("[7/7] hyperfine is not installed. Skipping the benchmark.")
+            return
+        print(f"[7/7] Benchmarking: {cmd}")
+        stock = self.hyperfine_mean(cmd, self.pkg_work / "bench-stock.json", extract_dir=None)
+        tuned = self.hyperfine_mean(cmd, self.pkg_work / "bench-tuned.json", extract_dir=extract_dir)
+        if stock is None or tuned is None or not stock:
+            print("      Benchmark failed. Check that the command works on this machine.")
+            return
+        delta = (tuned - stock) / stock * 100.0
+        print(f"      stock: {stock * 1000:.2f} ms   tuned: {tuned * 1000:.2f} ms   change: {delta:+.1f} %")
+        print("      The command must find the tuned binary through PATH, and both binaries must match.")
+        self.state["stages"]["benchmark"] = {
+            "command": cmd,
+            "stock_mean_seconds": stock,
+            "tuned_mean_seconds": tuned,
+            "change_percent": round(delta, 2),
+        }
+
+    def hyperfine_mean(self, cmd: str, out_json: Path, extract_dir: Path | None) -> float | None:
+        env = os.environ.copy()
+        if extract_dir is not None:
+            prefix = f"{extract_dir / 'usr' / 'bin'}:{extract_dir / 'bin'}"
+            env["PATH"] = prefix + ":" + self.system_path()
+        args = ["hyperfine", "--warmup", "3", "--runs", "10", "--export-json", str(out_json)]
+        rc, out, err = run(args + [cmd], cwd=self.pkg_work, env=env)
+        if rc != 0:
+            print(f"      hyperfine failed: {tail(err or out, 500)}")
+            return None
+        try:
+            return float(json.loads(out_json.read_text(encoding="utf-8"))["results"][0]["mean"])
+        except (OSError, KeyError, ValueError, IndexError) as exc:
+            print(f"      Could not read hyperfine output: {exc}")
+            return None
+
+    # --- main ----------------------------------------------------------------
+    def check_host_arch(self) -> None:
+        """Refuse a -march value that this CPU cannot run."""
+        required = ARCH_REQUIRED_FLAGS.get(self.arch)
+        if not required or self.args.force_arch:
+            return
+        flags = host_cpu_flags()
+        if not flags:
+            print("      CPU flags not available from /proc/cpuinfo. Arch check skipped.")
+            return
+        missing = sorted(required - flags)
+        if missing:
+            raise RuntimeError(
+                f"This CPU cannot run -march={self.arch} code. Missing CPU flags: {', '.join(missing)}. "
+                "Use --arch native or a lower target, or --force-arch to build anyway "
+                "(tests and benchmark will fail on this host)."
+            )
+
+    def prepare_sandbox(self) -> None:
+        if not self.chroot:
+            print("[sandbox] Building on the host (--sandbox host). Host libraries can leak into the build.")
+            self.state["stages"]["sandbox"] = {"type": "host"}
+            return
+        print(f"[sandbox] Clean chroot: {self.chroot.root}")
+        if self.chroot.exists():
+            print("      Using the existing chroot.")
+        else:
+            ok, why = CleanChroot.supported()
+            if not ok:
+                raise RuntimeError(
+                    "Clean chroot needs unprivileged user namespaces (or root): " + (why or "unshare failed")
+                    + ". Use --sandbox host to build on the host (not clean)."
+                )
+            self.chroot.bootstrap()
+        self.state["stages"]["sandbox"] = {
+            "type": "chroot", "root": str(self.chroot.root), "series": self.series,
+        }
+
+    def run(self) -> None:
+        self.check_host_arch()
+        self.prepare_sandbox()
+        self.fetch_source()
+        self.make_plan()
+        self.check_cves()
+        if self.args.pgo_workload:
+            self.build_pgo()
+        else:
+            self.build_with_repair()
+        self.run_tests()
+        # Tests gate the result: the build is not a success unless the suite passed.
+        tests_ok = self.state["stages"].get("tests", {}).get("ok") is True
+        if not tests_ok:
+            self.save_state()
+            if self.state.get("cve_patched"):
+                raise RuntimeError(
+                    "CVE patches were applied, but the test suite did not pass on the patched tree. "
+                    "The patched build is not a success."
+                )
+            raise RuntimeError("Tests did not pass on the tuned build. The build is not a success.")
+        self.check_flags()
+        self.benchmark()
+        self.save_state()
+        if self.state.get("cve_patched"):
+            print("NOTE: This build includes CVE patches. It is patched, not clean. "
+                  "See stages.cve_gate and stages.tests in state.json.")
+        print(f"Done. State file: {self.pkg_work / 'state.json'}")
+
+
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Rebuild an Ubuntu/Debian package with AMD Ryzen optimizations.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--package", "-p", required=True, help="source package name, e.g. gawk")
+    parser.add_argument("--arch", choices=sorted(ARCHES), default="znver4", help="Ryzen target")
+    parser.add_argument("--force-arch", action="store_true", help="build even when this CPU cannot run --arch")
+    parser.add_argument(
+        "--work-dir", default=os.environ.get("RYZEN_WORK_DIR", "/tmp/ryzen_pkg_builder")
+    )
+    parser.add_argument("--jobs", type=int, default=0, help="parallel build jobs (0 = all CPUs)")
+    parser.add_argument("--max-retries", type=int, default=3, help="LLM repair attempts")
+    parser.add_argument("--default-flags", action="store_true", help="skip the LLM plan stage")
+    parser.add_argument(
+        "--unattended", action="store_true",
+        help="apply LLM repair patches without asking (for unattended runs)",
+    )
+    parser.add_argument("--no-check", action="store_true", help="add nocheck to DEB_BUILD_OPTIONS")
+    parser.add_argument("--cve-patch-dir", help="directory with CVE-<id>.patch files to import")
+    parser.add_argument("--test-cmd", help="command that runs the package's test suite (default: auto-detect)")
+    parser.add_argument("--pgo-workload", help="shell command that trains PGO profiles (enables PGO)")
+    parser.add_argument("--benchmark-cmd", help="command to compare stock vs tuned, e.g. 'gawk --version'")
+    parser.add_argument(
+        "--sandbox", choices=["chroot", "host"], default=os.environ.get("RYZEN_SANDBOX", "chroot"),
+        help="build in a clean chroot (default) or on the host (host libraries can leak)",
+    )
+    parser.add_argument("--sysroot", help="clean chroot directory (default: <work-dir>/sysroot/<release>-<arch>)")
+    parser.add_argument("--mirror", default="http://archive.ubuntu.com/ubuntu", help="Ubuntu mirror for the clean chroot")
+    return parser.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    try:
+        DebianOptimizerAgent(parse_args(argv)).run()
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

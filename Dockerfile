@@ -1,0 +1,32 @@
+# Ryzen package agent, based on the latest Ubuntu release (26.10, Stonking Stingray).
+# For a long-term support base, change the tag to ubuntu:26.04.
+FROM ubuntu:26.10
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Enable universe and source (deb-src) packages.
+RUN sed -i -e 's/^Components: .*/Components: main universe restricted multiverse/' \
+           -e 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential dpkg-dev devscripts debhelper fakeroot quilt \
+      ccache mold lld \
+      cmake ninja-build meson pkg-config autoconf automake libtool \
+      gcc g++ gfortran clang rustc cargo \
+      hyperfine ca-certificates git python3 xz-utils \
+ && rm -rf /var/lib/apt/lists/* \
+ && ccache --max-size=5G
+
+WORKDIR /opt/ryzen-agent
+COPY ryzen_pkg_agent.py cve_patch.py ./
+
+# This container is already a clean environment, and Docker blocks the mounts
+# that the chroot sandbox needs. Build directly in the container.
+ENV RYZEN_SANDBOX=host
+
+# Source packages, logs and .deb files go here. Mount a volume to keep them.
+ENV RYZEN_WORK_DIR=/work
+VOLUME ["/work"]
+
+ENTRYPOINT ["python3", "/opt/ryzen-agent/ryzen_pkg_agent.py"]
+CMD ["--help"]
