@@ -110,6 +110,8 @@ DEFAULT_PLAN = {
 }
 
 SAFE_FLAG_RE = re.compile(r"^[A-Za-z0-9_+=,./:@%-]+$")
+DEB_PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+$")
+SECRET_ENV_NAMES = ("LLM_API_KEY",)
 
 # A C/C++/Fortran compile command in a build log. Link lines do not match.
 COMPILE_RE = re.compile(
@@ -170,6 +172,16 @@ def host_deb_arch() -> str:
         "x86_64": "amd64", "aarch64": "arm64", "armv7l": "armhf", "ppc64le": "ppc64el",
         "riscv64": "riscv64", "s390x": "s390x",
     }.get(platform.machine(), platform.machine())
+
+
+def validate_package_name(name: str) -> str:
+    """Return name when it is a safe Debian source package name."""
+    if not isinstance(name, str) or not DEB_PACKAGE_RE.fullmatch(name):
+        raise ValueError(
+            f"Invalid package name {name!r}. Use a Debian source package name: "
+            "lowercase letters, digits, '+', '-', or '.', starting with a letter or digit."
+        )
+    return name
 
 
 def parse_apt_changes(output: str) -> list[str]:
@@ -261,6 +273,14 @@ def source_tree_hash(root: Path) -> str:
                         digest.update(chunk)
                 digest.update(b"\0")
     return digest.hexdigest()
+
+
+def clean_host_env() -> dict[str, str]:
+    """Return a copy of the host environment without secret variables."""
+    env = os.environ.copy()
+    for name in SECRET_ENV_NAMES:
+        env.pop(name, None)
+    return env
 
 
 def secret_values() -> list[str]:
@@ -1038,12 +1058,19 @@ class CleanChroot:
 class DebianOptimizerAgent:
     def __init__(self, args: argparse.Namespace):
         self.args = args
-        self.pkg = args.package
         self.arch = args.arch
         self.host = host_release()
         self.series = os_release_field("VERSION_CODENAME")
         self.work = Path(args.work_dir).resolve()
-        self.pkg_work = self.work / self.pkg
+        try:
+            self.pkg = validate_package_name(args.package)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        self.pkg_work = (self.work / self.pkg).resolve()
+        if self.pkg_work == self.work or self.work not in self.pkg_work.parents:
+            raise RuntimeError(
+                f"Package work directory {self.pkg_work} is outside the work directory {self.work}"
+            )
         self.pkg_dir: Path | None = None
         self.plan = dict(DEFAULT_PLAN)
         self.llm = LLM()
@@ -1123,7 +1150,7 @@ class DebianOptimizerAgent:
         if chroot:
             rc, out, _ = chroot.run(["sh", "-c", script], env=self.clean_env())
         else:
-            rc, out, _ = run(["sh", "-c", script])
+            rc, out, _ = run(["sh", "-c", script], env=clean_host_env())
         versions = {tool: "unknown" for tool in tools}
         if rc == 0:
             for line in out.splitlines():
@@ -1554,7 +1581,7 @@ class DebianOptimizerAgent:
                 env["CC"] = "ccache gcc"
                 env["CXX"] = "ccache g++"
         else:
-            env = os.environ.copy()
+            env = clean_host_env()
             if shutil.which("ccache"):
                 env.setdefault("CC", "ccache gcc")
                 env.setdefault("CXX", "ccache g++")
@@ -2292,7 +2319,7 @@ Reply with the diff only."""
             self.chroot.run(["fakeroot", "debian/rules", "clean"], env=self.clean_env(), cwd=self.pkg_dir, bind=self.pkg_work, readonly=True)
             return
         cmd = ["fakeroot", "debian/rules", "clean"] if shutil.which("fakeroot") else ["debian/rules", "clean"]
-        run(cmd, cwd=self.pkg_dir)
+        run(cmd, cwd=self.pkg_dir, env=clean_host_env())
 
     def extract_debs(self, out_dir: Path) -> Path:
         """Extract all built .deb files into out_dir and return out_dir."""
@@ -2329,7 +2356,7 @@ Reply with the diff only."""
                         bind=self.pkg_work, readonly=True,
                     )
                 else:
-                    env = os.environ.copy()
+                    env = clean_host_env()
                     env["PATH"] = f"{bins / 'usr' / 'bin'}:{bins / 'bin'}:{self.system_path()}"
                     rc, out, err = run(["/bin/sh", "-c", self.args.pgo_workload], cwd=self.pkg_dir, env=env)
                 self.write_redacted_text(self.pkg_work / "pgo-workload.log", out + "\n" + err)
@@ -2421,7 +2448,7 @@ Reply with the diff only."""
                 # (for example "make -j2 check"), so check that a runner was found.
                 cmd, cwd, check_output = ["dh_auto_test"], self.pkg_dir, True
         print(f"      Command: {' '.join(shlex.quote(c) for c in cmd)}  in {cwd}")
-        env = self.clean_env() if self.chroot else os.environ.copy()
+        env = self.clean_env() if self.chroot else clean_host_env()
         env["DEB_BUILD_OPTIONS"] = self.build_env()["DEB_BUILD_OPTIONS"].replace(" nocheck", "").strip()
         runs: list[dict] = []
         passed = False
@@ -2648,7 +2675,7 @@ Reply with the diff only."""
 
     def find_program(self, program: str, extract_dir: Path | None) -> tuple[str | None, dict[str, str]]:
         """Resolve the program with the stock PATH or with the tuned binaries first."""
-        env = os.environ.copy()
+        env = clean_host_env()
         if extract_dir is not None:
             prefix = f"{extract_dir / 'usr' / 'bin'}:{extract_dir / 'bin'}"
             env["PATH"] = prefix + ":" + env.get("PATH", self.system_path())
@@ -2711,7 +2738,7 @@ Reply with the diff only."""
         except ValueError:
             tokens = cmd.split()
         extract_dir = self.extract_dir
-        env = os.environ.copy()
+        env = clean_host_env()
         while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
             key, value = tokens.pop(0).split("=", 1)
             env[key] = value
@@ -2891,7 +2918,7 @@ Reply with the diff only."""
             "--runs", str(self.args.benchmark_runs), "--export-json", str(out_json),
             "-n", "stock", cmd, "-n", "tuned", tuned_cmd,
         ]
-        rc, out, err = run(args, cwd=self.pkg_work)
+        rc, out, err = run(args, cwd=self.pkg_work, env=clean_host_env())
         if rc != 0:
             print(f"      hyperfine failed: {tail(err or out, 500)}")
             self.state["stages"]["benchmark"] = {
@@ -3132,6 +3159,10 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="Ubuntu mirror for the clean chroot and temporary source list",
     )
     args = parser.parse_args(argv)
+    try:
+        validate_package_name(args.package)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.benchmark_runs < 1:
         parser.error("--benchmark-runs must be 1 or more")
     if args.cache_keep < 1:

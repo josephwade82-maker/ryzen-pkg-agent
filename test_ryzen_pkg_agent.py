@@ -195,6 +195,28 @@ class FetchSourceTest(unittest.TestCase):
         self.assertIn("--source-dir", message)
 
 
+class PackageNameValidationTest(unittest.TestCase):
+    def test_parse_args_rejects_unsafe_package_names(self):
+        for name in ("../escape", "nested/name", "Demo", ".hidden", "-bad", "a"):
+            with self.subTest(name=name), contextlib.redirect_stderr(io.StringIO()), \
+                 self.assertRaises(SystemExit):
+                parse_args(["--package", name])
+
+    def test_agent_rejects_unsafe_package_from_direct_args(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        work = Path(tmp.name) / "work"
+        args = parse_args(["--package", "demo", "--work-dir", str(work)])
+        args.package = "../escape"
+        with self.assertRaisesRegex(RuntimeError, "Invalid package name"):
+            DebianOptimizerAgent(args)
+        self.assertFalse((Path(tmp.name) / "escape").exists())
+
+    def test_valid_package_name_is_accepted(self):
+        args = parse_args(["--package", "libstdc++6.1"])
+        self.assertEqual(args.package, "libstdc++6.1")
+
+
 STOCK_TIMES = [0.0030] * 10
 TUNED_TIMES = [0.0025] * 10
 
@@ -672,6 +694,28 @@ class SecretRedactionTest(unittest.TestCase):
         manifest_text = manifest_path.read_text(encoding="utf-8")
         self.assertNotIn(self.SECRET, manifest_text)
         self.assertIn("[REDACTED]", manifest_text)
+
+    def test_host_build_env_strips_api_key(self):
+        agent = self.make_build_agent()
+        agent.chroot = None
+        with mock.patch.dict(os.environ, {"LLM_API_KEY": self.SECRET, "HOST_KEEP_VAR": "yes"}):
+            env = agent.build_env()
+        self.assertNotIn("LLM_API_KEY", env)
+        self.assertEqual(env["HOST_KEEP_VAR"], "yes")
+
+    def test_host_test_env_strips_api_key(self):
+        agent = self.make_build_agent()
+        agent.chroot = None
+        agent.args.test_cmd = "true"
+        agent._build_cache_key = None
+        with mock.patch.dict(os.environ, {"LLM_API_KEY": self.SECRET, "HOST_KEEP_VAR": "yes"}), \
+             mock.patch.object(ryzen_pkg_agent, "run", return_value=(0, "PASS: ok\n", "")) as run_mock, \
+             contextlib.redirect_stdout(io.StringIO()):
+            agent.run_tests()
+        run_env = run_mock.call_args.kwargs["env"]
+        self.assertNotIn("LLM_API_KEY", run_env)
+        self.assertEqual(run_env["HOST_KEEP_VAR"], "yes")
+        self.assertTrue(agent.state["stages"]["tests"]["ok"])
 
     def test_error_output_and_llm_error_redact_secret(self):
         def noisy_run(agent):
