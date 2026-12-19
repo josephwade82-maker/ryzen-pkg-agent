@@ -125,6 +125,12 @@ def format_review(deb: Path, manifest: dict, metadata: dict[str, str],
         for key in ("available", "tool", "ok", "skipped", "log", "data"):
             if profile.get(key) not in (None, ""):
                 lines.append(f"  {key}: {profile[key]}")
+    repo = manifest.get("repository")
+    if isinstance(repo, dict):
+        lines.append("Repository:")
+        for key in ("path", "codename", "ok", "skipped", "log"):
+            if repo.get(key) not in (None, ""):
+                lines.append(f"  {key}: {repo[key]}")
     return lines
 
 

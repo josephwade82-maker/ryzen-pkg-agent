@@ -2472,6 +2472,7 @@ Reply with the diff only."""
             "build_flags": build_flags,
             "benchmark": stages.get("benchmark"),
             "performance_profile": stages.get("pperf"),
+            "repository": stages.get("repo"),
         }
 
     def write_provenance_manifest(self) -> Path:
@@ -2541,6 +2542,62 @@ Reply with the diff only."""
             print(f"      Profile saved: {log}")
         else:
             print(f"      Profile failed (exit code {rc}). Log: {log}")
+
+    def repository_dir(self) -> Path:
+        raw = getattr(self.args, "repo_dir", None)
+        return Path(raw).resolve() if raw else self.work / "repo"
+
+    def publish_repository(self) -> None:
+        """Publish built .deb files into a local APT repository with reprepro."""
+        repo = self.repository_dir()
+        debs = sorted(self.pkg_work.glob("*.deb"))
+        stage = {"path": str(repo), "debs": [deb.name for deb in debs]}
+        print(f"[repo] Publishing packages to {repo} with reprepro...")
+        if not debs:
+            print("      No .deb files to publish.")
+            stage.update(ok=False, error="no .deb files")
+            self.state["stages"]["repo"] = stage
+            return
+        exe = shutil.which("reprepro")
+        if not exe:
+            print("      reprepro is not installed. Skipping the local repository.")
+            stage.update(ok=False, skipped="reprepro not installed")
+            self.state["stages"]["repo"] = stage
+            return
+        codename = self.series or "local"
+        conf = repo / "conf"
+        conf.mkdir(parents=True, exist_ok=True)
+        distributions = conf / "distributions"
+        if not distributions.exists():
+            architectures = host_deb_arch()
+            distributions.write_text(
+                "Origin: ryzen-pkg-agent\n"
+                "Label: ryzen-pkg-agent\n"
+                f"Suite: {codename}\n"
+                f"Codename: {codename}\n"
+                f"Architectures: {architectures}\n"
+                "Components: main\n"
+                "Description: Local packages built by ryzen-pkg-agent\n",
+                encoding="utf-8",
+            )
+        logs = []
+        ok = True
+        for deb in debs:
+            rc, out, err = run(
+                [exe, "--basedir", str(repo), "includedeb", codename, str(deb)],
+                cwd=self.pkg_work,
+            )
+            logs.append(f"$ reprepro includedeb {codename} {deb.name}\n{out}\n{err}")
+            if rc != 0:
+                ok = False
+        log = self.pkg_work / "reprepro.log"
+        self.write_redacted_text(log, "\n".join(logs))
+        stage.update(ok=ok, codename=codename, log=str(log))
+        self.state["stages"]["repo"] = stage
+        if ok:
+            print(f"      Repository ready: {repo} (codename {codename})")
+        else:
+            print(f"      reprepro failed. See {log}")
 
     def benchmark_skip(self, cmd: str, error: str, stock_version: str | None = None,
                        tuned_version: str | None = None) -> None:
@@ -2796,6 +2853,7 @@ Reply with the diff only."""
             self.check_flags()
             self.benchmark()
             self.run_pperf()
+            self.publish_repository()
             manifest_path = self.write_provenance_manifest()
             self.save_state()
             if self.state.get("cve_patched"):
@@ -2847,6 +2905,10 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--builder", choices=["auto", "dpkg", "sbuild"],
         default=os.environ.get("RYZEN_BUILDER", "auto"),
         help="build command: auto uses sbuild on a host build when installed",
+    )
+    parser.add_argument(
+        "--repo-dir", default=os.environ.get("RYZEN_REPO_DIR"),
+        help="local APT repository directory for reprepro (default: <work-dir>/repo)",
     )
     parser.add_argument(
         "--sandbox", choices=["chroot", "host"], default=os.environ.get("RYZEN_SANDBOX", "chroot"),

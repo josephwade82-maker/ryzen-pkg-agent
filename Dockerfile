@@ -14,7 +14,7 @@ RUN sed -i -e 's/^Components: .*/Components: main universe restricted multiverse
       cmake ninja-build meson pkg-config autoconf automake libtool \
       gcc g++ gfortran clang rustc cargo \
       hyperfine ca-certificates git python3 xz-utils \
-      sbuild mmdebstrap uidmap \
+      sbuild mmdebstrap uidmap reprepro \
  && rm -rf /var/lib/apt/lists/* \
  && ccache --max-size=5G
 

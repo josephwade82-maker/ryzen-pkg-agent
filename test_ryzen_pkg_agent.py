@@ -940,6 +940,34 @@ class PackagingToolsTest(unittest.TestCase):
         self.assertEqual(self.agent.success_log, self.pkg_work / "build-1.log")
         self.assertTrue((self.pkg_work / "build-1.log").is_file())
 
+    def test_reprepro_publishes_debs_and_skips_when_missing(self):
+        deb = self.pkg_work / "demo_1.0_amd64.deb"
+        deb.write_bytes(b"debdata")
+        self.agent.args.repo_dir = str(self.root / "repo")
+        with mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value="/usr/bin/reprepro"), \
+             mock.patch.object(ryzen_pkg_agent, "run", return_value=(0, "ok", "")) as run_mock:
+            self.agent.publish_repository()
+        cmd = run_mock.call_args.args[0]
+        self.assertEqual(cmd, [
+            "/usr/bin/reprepro", "--basedir", str(self.root / "repo"),
+            "includedeb", "noble", str(deb),
+        ])
+        stage = self.agent.state["stages"]["repo"]
+        self.assertTrue(stage["ok"])
+        self.assertEqual(stage["debs"], [deb.name])
+        self.assertTrue((self.root / "repo" / "conf" / "distributions").is_file())
+        self.assertTrue(Path(stage["log"]).is_file())
+
+    def test_reprepro_skips_when_missing(self):
+        (self.pkg_work / "demo_1.0_amd64.deb").write_bytes(b"debdata")
+        self.agent.args.repo_dir = str(self.root / "repo")
+        with mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value=None), \
+             mock.patch.object(ryzen_pkg_agent, "run") as run_mock:
+            self.agent.publish_repository()
+        run_mock.assert_not_called()
+        self.assertEqual(self.agent.state["stages"]["repo"].get("skipped"),
+                         "reprepro not installed")
+
     def test_pperf_profiles_tuned_command_with_linux_perf(self):
         self.agent.args.benchmark_cmd = "demo --version"
         extract = self.pkg_work / "extracted"

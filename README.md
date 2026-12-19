@@ -98,6 +98,7 @@ package, and download changes that offline CI cannot see.
 | `--benchmark-runs N` | `10` | Measurement runs per command for `hyperfine`. At least `6` runs are needed for a reliable verdict. |
 | `--cache-keep N` | `3` | Keep at most `N` newest build cache entries per package. Older keys are removed after a new build cache save. |
 | `--builder` | `auto` | Build command: `auto` uses `sbuild` for host builds when it is installed, `sbuild` forces it, `dpkg` uses `dpkg-buildpackage`. |
+| `--repo-dir DIR` | `WORK_DIR/repo` | Local APT repository directory for `reprepro`. |
 | `--sandbox` | `chroot` | `chroot` builds in a clean chroot; `host` builds on the host (not clean). `RYZEN_SANDBOX` sets the default. |
 | `--sysroot DIR` | `WORK_DIR/sysroot/<release>-<arch>` | Clean chroot directory. Reused when it exists. |
 | `--mirror URL` | `http://archive.ubuntu.com/ubuntu` | Ubuntu mirror for the clean chroot and the temporary source list. |
@@ -227,6 +228,10 @@ The agent uses these packaging and profiling tools when they are available:
   `sbuild`; `--builder dpkg` keeps `dpkg-buildpackage`. A build in the managed
   clean chroot uses `dpkg-buildpackage` inside that chroot. `setup_toolchain.sh`
   installs `sbuild`, `mmdebstrap`, and `uidmap`.
+- `reprepro`: after a successful build, the agent publishes the built `.deb`
+  files into `WORK_DIR/repo` (or `--repo-dir DIR`) with `reprepro includedeb`.
+  It writes `conf/distributions` for the host release codename. If `reprepro`
+  is not installed or fails, the agent prints a warning and keeps the build.
 - `pperf`: in this project, `pperf` means **Linux perf**. After a successful
   benchmark, the agent runs `perf stat -e cycles,instructions,branches,branch-misses
   -- <command>` for the tuned command and saves the output to `perf.log`. If
