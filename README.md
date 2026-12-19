@@ -21,6 +21,7 @@ use **Ubuntu 26.04 LTS** instead. The scripts also work there (GCC 15.2, LLVM 21
 | `Dockerfile` | Ubuntu 26.10 image with the full toolchain. |
 | `setup_toolchain.sh` | Installs the same tools on an Ubuntu 26.10 or 26.04 host and enables `deb-src`. |
 | `check_test_gate.py` | Self-check: a tuned build with broken behavior must fail the test gate. |
+| `check_cve_sandbox.py` | Self-check: a CVE patch cannot follow a source-tree symlink to `/tmp` inside the chroot. |
 
 Python 3.10+ is enough. The code uses the standard library only, so there is no `pip install` step.
 
@@ -187,6 +188,17 @@ behavior is shown to fail the gate. Run it on a host with a prepared chroot:
 
 ```bash
 python3 check_test_gate.py --sysroot /path/to/chroot --arch native
+```
+
+`check_cve_sandbox.py` is a chroot-backed self-check for the CVE patch path
+rule. It creates a source tree with a symlink to a writable path under `/tmp`
+and calls the CVE patch applier with the same read-only chroot runner as the
+agent. A patch that follows that symlink must be rejected before the runner is
+called, with no target file written. A control patch to a regular file must
+dry-run and apply through the runner. Run it on a host with a prepared chroot:
+
+```bash
+python3 check_cve_sandbox.py --sysroot /path/to/chroot --arch native
 ```
 
 The test step is a gate. After the build, the agent runs the package's own test
