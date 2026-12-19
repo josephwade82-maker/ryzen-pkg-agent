@@ -14,16 +14,23 @@ those is dirty. The script reports it and fails. When --sysroot is not given,
 the script finds chroots under the work directory, including chroots in
 per-check subdirectories.
 
-Usage: python3 check_chroot.py [--work-dir DIR] [--sysroot DIR] [--arch native]
+Pass --report FILE to write a JSON report with pass/fail, time per check,
+dirty paths, package changes, and host tool versions.
+
+Usage: python3 check_chroot.py [--work-dir DIR] [--sysroot DIR] [--arch native] [--report FILE]
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import platform
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 CHECKS = (
@@ -113,11 +120,40 @@ def dirty_entries(roots: list[Path]) -> list[Path]:
     return found
 
 
+def tool_versions() -> dict[str, str | None]:
+    """Return versions of the host tools used by the checks."""
+    versions: dict[str, str | None] = {"python": platform.python_version()}
+    for command in ("gcc", "hyperfine", "dpkg-buildpackage", "unshare"):
+        path = shutil.which(command)
+        if not path:
+            versions[command] = None
+            continue
+        try:
+            proc = subprocess.run(
+                [path, "--version"], capture_output=True, text=True, timeout=10
+            )
+        except (OSError, subprocess.SubprocessError):
+            versions[command] = None
+            continue
+        lines = (proc.stdout or proc.stderr).strip().splitlines()
+        versions[command] = lines[0].strip() if proc.returncode == 0 and lines else None
+    return versions
+
+
+def write_report(path: str | Path | None, report: dict) -> None:
+    if not path:
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--work-dir", help="work directory (default: a temporary directory)")
     parser.add_argument("--sysroot", help="clean chroot directory (default: under work dir)")
     parser.add_argument("--arch", default="native", help="Ryzen target for the build checks")
+    parser.add_argument("--report", help="write a JSON report to this file")
     args = parser.parse_args()
 
     base = tempfile.mkdtemp(prefix="chroot-checks-") if not args.work_dir else args.work_dir
@@ -125,14 +161,22 @@ def main() -> int:
     work.mkdir(parents=True, exist_ok=True)
     here = Path(__file__).resolve().parent
     failed = []
+    checks_report = []
 
     for label, script, uses_arch in CHECKS:
+        started = time.monotonic()
         roots = chroot_roots(work, args.sysroot)
         dirty = dirty_entries(roots)
         if dirty:
+            dirty_paths = [str(path) for path in dirty]
             print(f"FAIL: dirty chroot before {label}: "
-                  + ", ".join(str(path) for path in dirty), flush=True)
+                  + ", ".join(dirty_paths), flush=True)
             failed.append(label)
+            checks_report.append({
+                "name": label, "script": script, "ok": False, "returncode": None,
+                "seconds": round(time.monotonic() - started, 3),
+                "dirty_paths": dirty_paths, "package_changes": [],
+            })
             continue
 
         packages_before = {root: chroot_packages(root) for root in roots}
@@ -153,21 +197,39 @@ def main() -> int:
                 diff = package_diff(packages_before[root], chroot_packages(root))
                 if diff:
                     changed.append(f"{root}: {diff}")
+        ok = False
         if dirty:
             print(f"FAIL: dirty chroot after {label}: a Build-Depends journal or "
                   "backup folder was left behind: "
                   + ", ".join(str(path) for path in dirty), flush=True)
-            failed.append(label)
         elif changed:
             print(f"FAIL: dirty chroot after {label}: package list changed: "
                   + "; ".join(changed), flush=True)
-            failed.append(label)
         elif proc.returncode == 0:
+            ok = True
             print(f"PASS: {label}\n", flush=True)
         else:
             print(f"FAIL: {label} exited with code {proc.returncode}\n", flush=True)
+        if not ok:
             failed.append(label)
+        checks_report.append({
+            "name": label, "script": script, "ok": ok, "returncode": proc.returncode,
+            "seconds": round(time.monotonic() - started, 3),
+            "dirty_paths": [str(path) for path in dirty],
+            "package_changes": changed,
+        })
 
+    report = {
+        "runner": "check_chroot.py",
+        "ok": not failed,
+        "work_dir": str(work),
+        "sysroot": str(Path(args.sysroot).resolve()) if args.sysroot else None,
+        "arch": args.arch,
+        "failed": failed,
+        "tools": tool_versions(),
+        "checks": checks_report,
+    }
+    write_report(args.report, report)
     if failed:
         print("FAIL: chroot self-checks failed: " + ", ".join(failed))
         return 1

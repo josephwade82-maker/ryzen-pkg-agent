@@ -337,10 +337,11 @@ Build-Depends journal (`.ryzen-build-deps.json`) or backup folder
 of those is dirty. New chroots created during a check have no saved before list,
 so only their journal and backup folder are checked. The script reports
 `FAIL: dirty chroot` and exits with code 1 if a check fails or the chroot is
-dirty:
+dirty. Pass `--report FILE` to write a JSON report with pass/fail, time per
+check, dirty paths, package changes, and host tool versions:
 
 ```bash
-python3 check_chroot.py --sysroot /path/to/chroot --arch native
+python3 check_chroot.py --sysroot /path/to/chroot --arch native --report report.json
 ```
 
 `check_releases.py` runs `check_chroot.py` on each supported Ubuntu release:
@@ -350,10 +351,11 @@ If not, it builds the chroot first. Each release uses its own check work
 directory under `WORK_DIR/runs/<series>-<arch>`. Before the runs, it removes
 chroots under `WORK_DIR/sysroot` that are not for a supported release. The
 default work directory is `/tmp/ryzen-chroot-checks`. Pass `--releases` to run
-only some releases:
+only some releases. Pass `--report FILE` to write a JSON report with pass/fail,
+time per check, dirty paths, and tool versions:
 
 ```bash
-python3 check_releases.py --work-dir /tmp/ryzen-chroot-checks --releases stonking --arch native
+python3 check_releases.py --work-dir /tmp/ryzen-chroot-checks --releases stonking --arch native --report report.json
 ```
 
 The test step is a gate. After the build, the agent runs the package's own test

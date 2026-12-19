@@ -13,6 +13,7 @@ from unittest import mock
 
 import check_chroot
 import check_launchpad_fallback as lp
+import check_releases
 import cve_patch
 from ryzen_pkg_agent import (
     ChrootLock, CleanChroot, DebianOptimizerAgent, compare_samples, debootstrap_package_file,
@@ -274,6 +275,17 @@ class CheckChrootPackagesTest(unittest.TestCase):
         self.assertIn("removed: bar:amd64", diff)
         self.assertIn("changed: foo:amd64: install ok installed 1.0 -> install ok installed 1.1", diff)
 
+    def run_main(self, work, root, argv, fake_check, tools=None):
+        output = io.StringIO()
+        with mock.patch.object(check_chroot, "CHECKS", (("fake", "fake_check.py", False),)), \
+             mock.patch.object(check_chroot.subprocess, "run", side_effect=fake_check), \
+             mock.patch.object(check_chroot, "tool_versions", return_value=tools or {"python": "3.12"}), \
+             mock.patch.object(sys, "argv", [
+                 "check_chroot.py", "--work-dir", str(work), "--sysroot", str(root), *argv,
+             ]), contextlib.redirect_stdout(output):
+            rc = check_chroot.main()
+        return rc, output.getvalue()
+
     def test_main_fails_when_a_check_leaves_a_package(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -283,21 +295,108 @@ class CheckChrootPackagesTest(unittest.TestCase):
         status.parent.mkdir(parents=True)
         status.write_text(self.status(("foo", "1.0")), encoding="utf-8")
         (root / ".ryzen-chroot").touch()
+        report_path = work / "report.json"
 
         def fake_check(cmd, **kwargs):
             status.write_text(self.status(("foo", "1.0"), ("leftover", "1.0")), encoding="utf-8")
             return SimpleNamespace(returncode=0)
 
-        output = io.StringIO()
-        with mock.patch.object(check_chroot, "CHECKS", (("fake", "fake_check.py", False),)), \
-             mock.patch.object(check_chroot.subprocess, "run", side_effect=fake_check), \
-             mock.patch.object(sys, "argv", [
-                 "check_chroot.py", "--work-dir", str(work), "--sysroot", str(root),
-             ]), contextlib.redirect_stdout(output):
-            rc = check_chroot.main()
+        rc, output = self.run_main(work, root, ["--report", str(report_path)], fake_check)
         self.assertEqual(rc, 1)
-        self.assertIn("FAIL: dirty chroot after fake: package list changed", output.getvalue())
-        self.assertIn("added: leftover:amd64", output.getvalue())
+        self.assertIn("FAIL: dirty chroot after fake: package list changed", output)
+        self.assertIn("added: leftover:amd64", output)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["failed"], ["fake"])
+        self.assertEqual(report["tools"], {"python": "3.12"})
+        check = report["checks"][0]
+        self.assertEqual(check["name"], "fake")
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["returncode"], 0)
+        self.assertGreaterEqual(check["seconds"], 0)
+        self.assertEqual(check["dirty_paths"], [])
+        self.assertIn("added: leftover:amd64", " ".join(check["package_changes"]))
+
+    def test_report_records_dirty_paths(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        work = Path(tmp.name)
+        root = work / "sysroot" / "noble-amd64"
+        (root / "var" / "lib" / "dpkg").mkdir(parents=True)
+        (root / "var" / "lib" / "dpkg" / "status").write_text(self.status(), encoding="utf-8")
+        (root / ".ryzen-chroot").touch()
+        journal = root / check_chroot.JOURNAL
+        report_path = work / "report.json"
+
+        def fake_check(cmd, **kwargs):
+            journal.write_text("{}\n", encoding="utf-8")
+            return SimpleNamespace(returncode=0)
+
+        rc, output = self.run_main(work, root, ["--report", str(report_path)], fake_check)
+        self.assertEqual(rc, 1)
+        self.assertIn("dirty chroot", output)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        check = report["checks"][0]
+        self.assertEqual(check["dirty_paths"], [str(journal)])
+        self.assertFalse(check["ok"])
+        self.assertIn("python", report["tools"])
+
+
+class CheckReleasesReportTest(unittest.TestCase):
+    def run_main(self, work, report_path, rc):
+        chroot = SimpleNamespace(root=work / "sysroot" / "noble-amd64")
+
+        def fake_run_checks(work_dir, chroot_obj, series, arch, check_report):
+            check_report.parent.mkdir(parents=True, exist_ok=True)
+            check_report.write_text(json.dumps({
+                "ok": rc == 0,
+                "checks": [{
+                    "name": "fake check", "ok": rc == 0, "seconds": 1.25,
+                    "dirty_paths": ["/tmp/sysroot/.ryzen-build-deps.json"] if rc else [],
+                }],
+            }), encoding="utf-8")
+            return rc
+
+        output = io.StringIO()
+        with mock.patch.object(check_releases, "prepare_chroot", return_value=(chroot, False)), \
+             mock.patch.object(check_releases, "run_checks", side_effect=fake_run_checks), \
+             mock.patch.object(check_releases, "tool_versions", return_value={"python": "3.12"}), \
+             mock.patch.object(sys, "argv", [
+                 "check_releases.py", "--work-dir", str(work), "--releases", "noble",
+                 "--arch", "native", "--report", str(report_path),
+             ]), contextlib.redirect_stdout(output):
+            result = check_releases.main()
+        return result, json.loads(report_path.read_text(encoding="utf-8"))
+
+    def test_release_report_embeds_checks_and_tools(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        work = Path(tmp.name)
+        report_path = work / "report.json"
+        rc, report = self.run_main(work, report_path, 0)
+        self.assertEqual(rc, 0)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["tools"], {"python": "3.12"})
+        release = report["releases"][0]
+        self.assertEqual(release["series"], "noble")
+        self.assertTrue(release["ok"])
+        self.assertGreaterEqual(release["seconds"], 0)
+        self.assertEqual(release["dirty_paths"], [])
+        self.assertEqual(release["checks"][0]["name"], "fake check")
+        self.assertEqual(release["checks"][0]["seconds"], 1.25)
+
+    def test_release_report_marks_failure_and_dirty_paths(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        work = Path(tmp.name)
+        report_path = work / "report.json"
+        rc, report = self.run_main(work, report_path, 1)
+        self.assertEqual(rc, 1)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["failed"], ["noble"])
+        release = report["releases"][0]
+        self.assertFalse(release["ok"])
+        self.assertEqual(release["dirty_paths"], ["/tmp/sysroot/.ryzen-build-deps.json"])
 
 
 class CompareSamplesTest(unittest.TestCase):

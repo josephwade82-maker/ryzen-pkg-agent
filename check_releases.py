@@ -6,19 +6,23 @@ For each release, the runner reuses <work-dir>/sysroot/<series>-<arch> when it
 exists. Otherwise it builds the chroot with CleanChroot.bootstrap. It then runs
 check_chroot.py on that chroot and keeps the per-release check work in
 <work-dir>/runs/<series>-<arch>. Old chroots under <work-dir>/sysroot that are
-not for a supported release are removed first.
+not for a supported release are removed first. Pass --report FILE to write a
+JSON report with pass/fail, time per check, dirty paths, and tool versions.
 
-Usage: python3 check_releases.py [--work-dir DIR] [--releases LIST] [--arch native] [--mirror URL]
+Usage: python3 check_releases.py [--work-dir DIR] [--releases LIST] [--arch native] [--mirror URL] [--report FILE]
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
+from check_chroot import tool_versions, write_report
 from ryzen_pkg_agent import CleanChroot, host_deb_arch
 
 # Ubuntu releases supported by this starter (Ubuntu 24.04 and newer, in support).
@@ -89,13 +93,15 @@ def prepare_chroot(work: Path, series: str, arch: str, mirror: str) -> tuple[Cle
     return chroot, True
 
 
-def run_checks(work: Path, chroot: CleanChroot, series: str, arch: str) -> int:
+def run_checks(work: Path, chroot: CleanChroot, series: str, arch: str,
+               report_path: Path) -> int:
     checks_work = work / "runs" / f"{series}-{arch}"
     cmd = [
         sys.executable, str(Path(__file__).resolve().parent / "check_chroot.py"),
         "--work-dir", str(checks_work),
         "--sysroot", str(chroot.root),
         "--arch", arch,
+        "--report", str(report_path),
     ]
     print(f"checks {series}: {' '.join(cmd)}", flush=True)
     return subprocess.run(cmd).returncode
@@ -109,6 +115,7 @@ def main() -> int:
                         "(default: all supported releases)")
     parser.add_argument("--arch", default="native", help="Ryzen target for the build checks")
     parser.add_argument("--mirror", default=DEFAULT_MIRROR, help="Ubuntu mirror for new chroots")
+    parser.add_argument("--report", help="write a JSON report to this file")
     args = parser.parse_args()
 
     try:
@@ -129,21 +136,60 @@ def main() -> int:
         return 1
 
     failed = []
+    releases_report = []
     for series in releases:
         print(f"=== release {series} ({arch}) ===", flush=True)
+        started = time.monotonic()
         try:
-            chroot, _created = prepare_chroot(work, series, arch, args.mirror)
+            chroot, created = prepare_chroot(work, series, arch, args.mirror)
         except (RuntimeError, OSError) as exc:
             print(f"FAIL: chroot {series}: {exc}\n", flush=True)
             failed.append(series)
+            releases_report.append({
+                "series": series, "target_arch": args.arch, "ok": False,
+                "seconds": round(time.monotonic() - started, 3),
+                "error": str(exc), "dirty_paths": [], "checks": [],
+            })
             continue
-        rc = run_checks(work, chroot, series, args.arch)
+        report_path = work / "runs" / f"{series}-{arch}" / "report.json"
+        report_path.unlink(missing_ok=True)
+        rc = run_checks(work, chroot, series, args.arch, report_path)
+        seconds = round(time.monotonic() - started, 3)
+        checks = []
+        if report_path.is_file():
+            try:
+                data = json.loads(report_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("checks"), list):
+                    checks = data["checks"]
+            except (OSError, ValueError) as exc:
+                print(f"warning: could not read check report: {exc}", flush=True)
+        dirty_paths = [
+            path for check in checks if isinstance(check, dict)
+            for path in check.get("dirty_paths", [])
+        ]
+        releases_report.append({
+            "series": series, "target_arch": args.arch, "ok": rc == 0,
+            "seconds": seconds, "chroot": str(chroot.root),
+            "chroot_created": created, "dirty_paths": dirty_paths,
+            "check_report": str(report_path), "checks": checks,
+        })
         if rc == 0:
             print(f"PASS: release {series}\n", flush=True)
         else:
             print(f"FAIL: release {series}: check_chroot.py exited with code {rc}\n", flush=True)
             failed.append(series)
 
+    report = {
+        "runner": "check_releases.py",
+        "ok": not failed,
+        "work_dir": str(work),
+        "arch": args.arch,
+        "host_arch": arch,
+        "failed": failed,
+        "tools": tool_versions(),
+        "releases": releases_report,
+    }
+    write_report(args.report, report)
     if failed:
         print("FAIL: releases failed: " + ", ".join(failed))
         return 1
