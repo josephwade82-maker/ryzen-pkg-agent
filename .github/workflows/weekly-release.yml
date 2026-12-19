@@ -32,26 +32,14 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            sbuild mmdebstrap uidmap debootstrap reprepro gcc make dpkg-dev
+            sbuild mmdebstrap uidmap reprepro dpkg-dev
           dist="$(. /etc/os-release && echo "${VERSION_CODENAME}")"
           arch="$(dpkg --print-architecture)"
           tarball="$HOME/.cache/sbuild/${dist}-${arch}.tar.gz"
           mkdir -p "$HOME/.cache/sbuild"
-          if [ ! -f "$tarball" ]; then
-            chroot_dir="$(mktemp -d)"
-            if ! sbuild-createchroot --chroot-mode=unshare \
-              --make-sbuild-tarball="$tarball" \
-              --components=main,universe --include=gcc,make,ccache,dpkg-dev \
-              "$dist" "$chroot_dir" "http://archive.ubuntu.com/ubuntu"; then
-              rm -rf "$chroot_dir" "$tarball"
-              chroot_dir="$(mktemp -d)"
-              sudo sbuild-createchroot \
-                --make-sbuild-tarball="$tarball" \
-                --components=main,universe --include=gcc,make,ccache,dpkg-dev \
-                "$dist" "$chroot_dir" "http://archive.ubuntu.com/ubuntu"
-              sudo chown "$(id -u):$(id -g)" "$tarball"
-            fi
-            rm -rf "$chroot_dir"
-          fi
+          sudo mmdebstrap --variant=buildd --components=main,universe \
+            --include=gcc,make,ccache,dpkg-dev --skip=output/dev \
+            "$dist" "$tarball" "http://archive.ubuntu.com/ubuntu"
+          sudo chown "$(id -u):$(id -g)" "$tarball"
       - name: Run real sbuild and reprepro check
         run: env PYTHONDONTWRITEBYTECODE=1 python3 check_packaging_tools_real.py
