@@ -843,6 +843,53 @@ class StageCacheTest(unittest.TestCase):
         self.assertFalse(self.agent.restore_build_cache(key))
         self.assertFalse((self.agent.cache_root() / key).exists())
 
+    def test_build_cache_rejects_old_entry_without_checksums(self):
+        key = self.agent.build_cache_key()
+        (self.pkg_work / "demo_1.0_amd64.deb").write_bytes(b"debdata")
+        self.agent.save_build_cache(key)
+        meta_path = self.agent.cache_root() / key / "build" / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta.pop("checksums", None)
+        meta.pop("source_hash", None)
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        self.assertFalse(self.agent.restore_build_cache(key))
+        self.assertFalse((self.agent.cache_root() / key).exists())
+
+    def test_build_cache_rejects_missing_cached_file(self):
+        key = self.agent.build_cache_key()
+        (self.pkg_work / "demo_1.0_amd64.deb").write_bytes(b"debdata")
+        log = self.pkg_work / "build-1.log"
+        log.write_text("build ok\n", encoding="utf-8")
+        self.agent.success_log = log
+        self.agent.save_build_cache(key)
+        cached_log = self.agent.cache_root() / key / "build" / "build.log"
+        cached_log.unlink()
+        self.assertFalse(self.agent.restore_build_cache(key))
+        self.assertFalse((self.agent.cache_root() / key).exists())
+
+    def test_build_cache_rejects_damaged_build_log(self):
+        key = self.agent.build_cache_key()
+        (self.pkg_work / "demo_1.0_amd64.deb").write_bytes(b"debdata")
+        log = self.pkg_work / "build-1.log"
+        log.write_text("build ok\n", encoding="utf-8")
+        self.agent.success_log = log
+        self.agent.save_build_cache(key)
+        cached_log = self.agent.cache_root() / key / "build" / "build.log"
+        cached_log.write_text("damaged build log\n", encoding="utf-8")
+        self.assertFalse(self.agent.restore_build_cache(key))
+        self.assertFalse((self.agent.cache_root() / key).exists())
+
+    def test_build_cache_rejects_damaged_patch(self):
+        key = self.agent.build_cache_key()
+        (self.pkg_work / "demo_1.0_amd64.deb").write_bytes(b"debdata")
+        patch = self.pkg_work / "ai_fix_1.patch"
+        patch.write_text("repair diff\n", encoding="utf-8")
+        self.agent.save_build_cache(key)
+        cached_patch = self.agent.cache_root() / key / "build" / "patches" / patch.name
+        cached_patch.write_text("damaged patch\n", encoding="utf-8")
+        self.assertFalse(self.agent.restore_build_cache(key))
+        self.assertFalse((self.agent.cache_root() / key).exists())
+
     def test_build_cache_prunes_old_keys(self):
         self.agent.args = parse_args([
             "--package", "demo", "--sandbox", "host", "--cache-keep", "2"
