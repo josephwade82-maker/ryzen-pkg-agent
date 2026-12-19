@@ -4,6 +4,7 @@
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -365,7 +366,7 @@ class CheckReleasesReportTest(unittest.TestCase):
     def run_main(self, work, report_path, rc):
         chroot = SimpleNamespace(root=work / "sysroot" / "noble-amd64")
 
-        def fake_run_checks(work_dir, chroot_obj, series, arch, check_report):
+        def fake_run_checks(chroot_obj, series, arch, run_dir, check_report):
             check_report.parent.mkdir(parents=True, exist_ok=True)
             check_report.write_text(json.dumps({
                 "ok": rc == 0,
@@ -403,6 +404,11 @@ class CheckReleasesReportTest(unittest.TestCase):
         self.assertEqual(release["dirty_paths"], [])
         self.assertEqual(release["checks"][0]["name"], "fake check")
         self.assertEqual(release["checks"][0]["seconds"], 1.25)
+        self.assertTrue(Path(release["run_dir"]).is_dir())
+        self.assertIn("disk_use", report)
+        self.assertIn("work_bytes", report["disk_use"])
+        self.assertIn("sysroot_bytes", report["disk_use"])
+        self.assertIn("runs_bytes", report["disk_use"])
 
     def test_release_report_marks_failure_and_dirty_paths(self):
         tmp = tempfile.TemporaryDirectory()
@@ -416,6 +422,97 @@ class CheckReleasesReportTest(unittest.TestCase):
         release = report["releases"][0]
         self.assertFalse(release["ok"])
         self.assertEqual(release["dirty_paths"], ["/tmp/sysroot/.ryzen-build-deps.json"])
+
+
+class CheckReleasesCleanupTest(unittest.TestCase):
+    def make_work(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return Path(tmp.name)
+
+    def test_cleans_old_and_selected_chroots_and_runs(self):
+        work = self.make_work()
+        old_chroot = work / "sysroot" / "plucky-amd64"
+        noble_chroot = work / "sysroot" / "noble-amd64"
+        stonking_chroot = work / "sysroot" / "stonking-amd64"
+        for path in (old_chroot, noble_chroot, stonking_chroot):
+            path.mkdir(parents=True)
+            (path / "file").write_text("x", encoding="utf-8")
+        lock = work / "sysroot" / ".stonking-amd64.lock"
+        lock.write_text("lock", encoding="utf-8")
+        old_run = work / "runs" / "plucky-native" / "20260101T000000000000Z"
+        stonking_run = work / "runs" / "stonking-native" / "20260101T000000000000Z"
+        old_run.mkdir(parents=True)
+        stonking_run.mkdir(parents=True)
+
+        self.assertEqual(check_releases.cleanup_old_chroots(work, "amd64"), [old_chroot])
+        self.assertEqual(check_releases.cleanup_old_runs(work), [work / "runs" / "plucky-native"])
+        self.assertEqual(check_releases.clean_release_artifacts(work, "stonking"),
+                         [stonking_chroot, work / "runs" / "stonking-native"])
+        self.assertFalse(old_chroot.exists())
+        self.assertFalse((work / "runs" / "plucky-native").exists())
+        self.assertFalse(stonking_chroot.exists())
+        self.assertFalse(lock.exists())
+        self.assertTrue(noble_chroot.exists())
+        self.assertFalse((work / "runs" / "stonking-native").exists())
+
+    def test_keep_runs_retains_newest_folders(self):
+        work = self.make_work()
+        base = work / "runs" / "noble-native"
+        stamps = ["20260101T000000000000Z", "20260102T000000000000Z", "20260103T000000000000Z"]
+        for stamp in stamps:
+            (base / stamp).mkdir(parents=True)
+        (base / "good").mkdir()
+
+        removed = check_releases.prune_run_folders(work, 2)
+        self.assertEqual(removed, [base / stamps[0]])
+        self.assertTrue((base / stamps[1]).is_dir())
+        self.assertTrue((base / stamps[2]).is_dir())
+        self.assertTrue((base / "good").is_dir())
+        check_releases.prune_run_folders(work, 0)
+        self.assertFalse((base / stamps[1]).exists())
+        self.assertFalse((base / stamps[2]).exists())
+
+    def test_keep_chroots_protects_selected_releases(self):
+        work = self.make_work()
+        oldest = work / "sysroot" / "noble-amd64"
+        middle = work / "sysroot" / "resolute-amd64"
+        selected = work / "sysroot" / "stonking-amd64"
+        for index, path in enumerate((oldest, middle, selected)):
+            path.mkdir(parents=True)
+            os.utime(path, (1000 + index, 1000 + index))
+        lock = work / "sysroot" / ".noble-amd64.lock"
+        lock.write_text("lock", encoding="utf-8")
+
+        removed = check_releases.prune_chroots(work, {"stonking-amd64"}, 1)
+        self.assertEqual(removed, [oldest])
+        self.assertTrue(middle.is_dir())
+        self.assertTrue(selected.is_dir())
+        self.assertFalse(lock.exists())
+
+    def test_disk_summary_counts_chroots_runs_and_prints_sizes(self):
+        work = self.make_work()
+        chroot = work / "sysroot" / "noble-amd64"
+        chroot.mkdir(parents=True)
+        (chroot / "file").write_bytes(b"a" * 2048)
+        run = work / "runs" / "noble-native" / "20260101T000000000000Z"
+        run.mkdir(parents=True)
+        (run / "file").write_bytes(b"b" * 512)
+
+        summary = check_releases.disk_summary(work)
+        self.assertEqual(summary["chroots"]["noble-amd64"], 2048)
+        self.assertEqual(summary["sysroot_bytes"], 2048)
+        self.assertEqual(summary["runs"]["noble-native"], 512)
+        self.assertEqual(summary["runs_bytes"], 512)
+        self.assertEqual(summary["work_bytes"], 2560)
+        self.assertGreaterEqual(summary["free_bytes"], 0)
+        self.assertEqual(check_releases.human_size(1024), "1.0 KiB")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            check_releases.print_disk_summary(work, summary)
+        text = output.getvalue()
+        self.assertIn("noble-amd64: 2.0 KiB", text)
+        self.assertIn("noble-native: 512 B", text)
 
 
 class CompareSamplesTest(unittest.TestCase):
