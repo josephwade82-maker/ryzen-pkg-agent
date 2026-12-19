@@ -205,6 +205,8 @@ class FakeChroot:
         self.changes = []
         self.fail_download_names = set()
         self.use_preload = False
+        self.dpkg_unmet = "Unmet build dependencies: libfoo-dev\n"
+        self.apt_specs = []
 
     def exists(self):
         return True
@@ -231,12 +233,13 @@ class FakeChroot:
         return {name: {self.versions[name]} for name in names if name in self.versions}
 
     def apt_satisfy(self, specs, update=True):
+        self.apt_specs.append(list(specs))
         self.versions["partial-dep"] = "1.0"
         raise RuntimeError("Could not install Build-Depends in the chroot:")
 
     def run(self, cmd, **kwargs):
         if cmd == ["dpkg-checkbuilddeps"]:
-            return 1, "Unmet build dependencies: libfoo-dev\n", ""
+            return 1, self.dpkg_unmet, ""
         if cmd[0] == "sh" and "dpkg-repack" in cmd[2]:
             pkg = cmd[2].split()[-1]
             backup = self.root / ".ryzen-build-deps-debs"
@@ -449,6 +452,25 @@ class ChrootJournalTest(unittest.TestCase):
         self.assertEqual(self.chroot.restored, [])
         self.assertFalse(self.journal.exists())
         self.assertFalse((self.root / ".ryzen-build-deps-debs").exists())
+
+    def test_install_build_deps_parses_dpkg_message_in_any_case(self):
+        self.agent.pkg_dir = self.root / "src"
+        self.agent.pkg_work = self.root
+        for message in (
+            "Unmet build dependencies: libfoo-dev\n",
+            "unmet build dependencies: libfoo-dev\n",
+        ):
+            with self.subTest(message=message.strip()):
+                self.journal.unlink(missing_ok=True)
+                self.chroot.dpkg_unmet = message
+                self.chroot.apt_specs = []
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        self.agent.install_build_deps()
+                self.assertEqual(self.chroot.apt_specs, [["libfoo-dev"]])
+                self.assertIn("Installing Build-Depends in the chroot: libfoo-dev", out.getvalue())
+                self.assertIn("Could not install Build-Depends", str(ctx.exception))
 
     def test_install_refuses_when_old_version_is_missing_from_apt(self):
         self.agent.pkg_dir = self.root / "src"
