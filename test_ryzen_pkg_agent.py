@@ -1118,9 +1118,10 @@ class PackagingToolsTest(unittest.TestCase):
              mock.patch.object(ryzen_pkg_agent, "run") as run_mock:
             with self.assertRaisesRegex(
                 RuntimeError,
-                "Missing sbuild unshare chroot tarball for noble-amd64.*sbuild-createchroot",
-            ):
+                "Missing sbuild unshare chroot tarball for noble-amd64.*mmdebstrap.*--variant=buildd",
+            ) as caught:
                 self.agent.build_command(env)
+            self.assertNotIn("sbuild-createchroot", str(caught.exception))
             run_mock.assert_not_called()
             self.assertFalse((self.pkg_work / "sbuild.conf").exists())
 

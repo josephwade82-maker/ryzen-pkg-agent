@@ -2144,8 +2144,9 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
             f"Missing sbuild unshare chroot tarball for {dist}-{arch} in {cache}. "
             f"Expected {dist}-{arch}, {dist}-{arch}-sbuild, {dist}, or {dist}-sbuild "
             "with a .tar, .tar.gz, .tar.xz, or .tar.zst suffix. "
-            "Create it with: sbuild-createchroot --chroot-mode=unshare "
-            f"--make-sbuild-tarball={target} {dist} \"$(mktemp -d)\" "
+            "Create it with: sudo mmdebstrap --variant=buildd "
+            "--components=main,universe --include=gcc,make,ccache,dpkg-dev "
+            f"--skip=output/dev {dist} {shlex.quote(str(target))} "
             "http://archive.ubuntu.com/ubuntu. Or use --builder dpkg."
         )
 

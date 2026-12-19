@@ -6,9 +6,9 @@ and publishes the resulting .deb with the real reprepro command. It checks the
 sbuild config, the built package metadata, the repository metadata, and the
 package list from reprepro. It does not use fake wrappers.
 
-It needs real sbuild, reprepro, gcc, make, and a usable sbuild unshare chroot
-for the selected release. The weekly CI workflow installs these tools and
-prepares the chroot. It needs network access for the sbuild chroot setup.
+It needs real sbuild, reprepro, dpkg-deb, and a usable sbuild unshare chroot
+for the selected release with gcc and make installed. The weekly CI workflow
+installs the tools and prepares the chroot with mmdebstrap.
 
 Usage: python3 check_packaging_tools_real.py [--work-dir DIR] [--dist DIST]
 """
@@ -24,19 +24,7 @@ from pathlib import Path
 
 from ryzen_pkg_agent import DebianOptimizerAgent, os_release_field, parse_args
 
-PROGRAM = r"""\
-#include <stdio.h>
-#include <string.h>
-
-int main(int argc, char **argv) {
-    if (argc > 1 && strcmp(argv[1], "--version") == 0) {
-        puts("realcheck 1.0");
-        return 0;
-    }
-    puts("ok");
-    return 0;
-}
-"""
+PROGRAM = "int main(void) { return 0; }\n"
 
 MAKEFILE = """\
 CFLAGS ?= -O2
@@ -57,13 +45,13 @@ Rules-Requires-Root: no
 
 Package: realcheck
 Architecture: any
-Depends: ${shlibs:Depends}, ${misc:Depends}
 Description: real packaging tool check
  Test package for check_packaging_tools_real.py.
 """
 
 RULES = """\
 #!/usr/bin/make -f
+.PHONY: build binary clean
 export DEB_CFLAGS_MAINT_APPEND = $(DEB_CFLAGS_APPEND)
 export DEB_LDFLAGS_MAINT_APPEND = $(DEB_LDFLAGS_APPEND)
 ARCH := $(shell dpkg-architecture -qDEB_HOST_ARCH)
@@ -122,7 +110,7 @@ def main() -> int:
 
     temp = None
     try:
-        for tool in ("sbuild", "reprepro", "dpkg-deb", "gcc", "make"):
+        for tool in ("sbuild", "reprepro", "dpkg-deb"):
             require(shutil.which(tool) is not None,
                     f"{tool} is not installed; install real sbuild and reprepro first")
         print(f"sbuild: {tool_version('sbuild')}", flush=True)

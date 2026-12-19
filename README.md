@@ -235,8 +235,9 @@ The agent uses these packaging and profiling tools when they are available:
   `dpkg-buildpackage`. Before it writes `sbuild.conf`, the agent checks for the
   unshare chroot tarball in `~/.cache/sbuild/`. It looks for the release and
   architecture name (for example `noble-amd64.tar.gz`, `.tar.xz`, `.tar.zst`,
-  or a `-sbuild` name) and stops with a clear error and setup command if the
-  tarball is missing. A build in the managed clean chroot uses
+  or a `-sbuild` name) and stops with a clear error and an `mmdebstrap` setup
+  command if the tarball is missing, matching the weekly workflow. A build in
+  the managed clean chroot uses
   `dpkg-buildpackage` inside that chroot. `setup_toolchain.sh`
   installs `sbuild`, `mmdebstrap`, and `uidmap`.
 - `reprepro`: after a successful build, the agent publishes the built `.deb`
@@ -608,5 +609,5 @@ commands, then any build log line. It prints one of three results and saves it i
 The agent calls `sbuild`, `reprepro`, EECS-NTNU pperf (`sampler`), and Linux
 `perf` when you install them. It does not install a package for them at runtime.
 See "Build tools and local repository" above. For a real sbuild and reprepro
-check, install `sbuild`, `reprepro`, `gcc`, and `make`, prepare an sbuild unshare
-chroot, and run `python3 check_packaging_tools_real.py`.
+check, install `sbuild` and `reprepro`, prepare an sbuild unshare chroot with
+`gcc` and `make`, and run `python3 check_packaging_tools_real.py`.
