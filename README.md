@@ -55,6 +55,15 @@ The image also sets `RYZEN_SANDBOX=host`: the container is already clean, and Do
 blocks the mounts that the chroot sandbox needs. With `--sandbox host` inside the
 container, builds still cannot see the host's libraries.
 
+## Continuous integration
+
+`.github/workflows/checks.yml` runs on each push and pull request. It runs all
+Python unit tests and the offline pipeline check (`check_pipeline.py`) on
+`ubuntu-latest`. The pipeline step builds a fresh clean chroot with network
+access, so it takes a few minutes. It uses a fake LLM server and needs no LLM
+key. The workflow runs the pipeline check as root (`sudo`) so chroot setup does
+not depend on user namespaces.
+
 ## Options
 
 | Option | Default | Meaning |
