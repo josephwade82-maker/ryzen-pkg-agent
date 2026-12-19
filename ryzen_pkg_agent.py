@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import gzip
 import json
 import os
 import platform
@@ -385,6 +386,19 @@ class ChrootLock:
                         os.close(fd)
 
 
+def debootstrap_package_file(packages_text: str) -> str | None:
+    """Return the pool path of the debootstrap .deb in a Packages file."""
+    for stanza in packages_text.split("\n\n"):
+        fields = {}
+        for line in stanza.splitlines():
+            if ":" in line and not line.startswith(" "):
+                key, value = line.split(":", 1)
+                fields[key.strip()] = value.strip()
+        if fields.get("Package") == "debootstrap" and fields.get("Filename"):
+            return fields["Filename"]
+    return None
+
+
 class CleanChroot:
     """Clean Ubuntu chroot, entered with Linux user namespaces (works without root)."""
 
@@ -545,28 +559,7 @@ class CleanChroot:
         if rc != 0:
             raise RuntimeError("Could not build the chroot setup helper: " + tail(err or out, 600))
 
-    def bootstrap(self, say=print) -> bool:
-        """Create and fill the chroot if it does not exist. Return True when created."""
-        if self.exists():
-            return False
-        url = self._base_image_url()
-        say(f"      Creating clean chroot at {self.root} ...")
-        say(f"      Downloading {url.rsplit('/', 1)[-1]} ...")
-        self.root.parent.mkdir(parents=True, exist_ok=True)
-        tarball = self.root.parent / f".ubuntu-base-{self.series}-{self.arch}.tar.gz"
-        try:
-            with urllib.request.urlopen(url, timeout=180) as resp, open(tarball, "wb") as fh:
-                shutil.copyfileobj(resp, fh)
-        except (urllib.error.URLError, OSError) as exc:
-            raise RuntimeError(f"Could not download the Ubuntu base image: {exc}") from exc
-        if self.root.exists():
-            shutil.rmtree(self.root)
-        self.root.mkdir(parents=True)
-        rc, out, err = run(["tar", "-xzf", str(tarball), "-C", str(self.root)])
-        tarball.unlink(missing_ok=True)
-        if rc != 0:
-            raise RuntimeError("Could not extract the Ubuntu base image: " + tail(err or out, 800))
-        self._write_config()
+    def _prepare_devices(self) -> None:
         for d in self.DEVICES:
             p = self.root / "dev" / d
             if p.exists() or p.is_symlink():
@@ -579,6 +572,78 @@ class CleanChroot:
             ptmx.unlink()
         ptmx.touch()
         os.chmod(self.root / "tmp", 0o1777)
+
+    def _debootstrap_from_mirror(self, say=print) -> tuple[Path, Path]:
+        """Download and extract debootstrap for this Ubuntu release."""
+        extract = self.state_dir / "debootstrap-root"
+        script = extract / "usr" / "sbin" / "debootstrap"
+        db_dir = extract / "usr" / "share" / "debootstrap"
+        if script.is_file() and db_dir.is_dir():
+            return script, db_dir
+        say("      Downloading debootstrap from the mirror ...")
+        filename = None
+        for dist in (self.series, self.series + "-updates"):
+            url = f"{self.mirror}/dists/{dist}/main/binary-{self.arch}/Packages.gz"
+            try:
+                with urllib.request.urlopen(url, timeout=60) as resp:
+                    data = gzip.decompress(resp.read())
+            except (urllib.error.URLError, OSError, gzip.BadGzipFile):
+                continue
+            filename = debootstrap_package_file(data.decode("utf-8", "replace"))
+            if filename:
+                break
+        if not filename:
+            raise RuntimeError(f"Could not find the debootstrap package on {self.mirror} for {self.series}")
+        deb_url = f"{self.mirror}/{filename.lstrip('/')}"
+        deb = self.state_dir / "debootstrap.deb"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            with urllib.request.urlopen(deb_url, timeout=120) as resp, open(deb, "wb") as fh:
+                shutil.copyfileobj(resp, fh)
+        except (urllib.error.URLError, OSError) as exc:
+            raise RuntimeError(f"Could not download debootstrap from {deb_url}: {exc}") from exc
+        if extract.exists():
+            shutil.rmtree(extract)
+        rc, out, err = run(["dpkg-deb", "-x", str(deb), str(extract)])
+        deb.unlink(missing_ok=True)
+        if rc != 0:
+            raise RuntimeError("Could not extract debootstrap: " + tail(err or out, 600))
+        if not script.is_file() or not db_dir.is_dir():
+            raise RuntimeError("The debootstrap package has an unexpected layout")
+        return script, db_dir
+
+    def _bootstrap_debootstrap(self, say=print) -> None:
+        """Create the chroot root filesystem with debootstrap."""
+        script, db_dir = self._debootstrap_from_mirror(say)
+        say(f"      Bootstrapping {self.series} with debootstrap ...")
+        if self.root.exists():
+            shutil.rmtree(self.root)
+        self.root.mkdir(parents=True)
+        cmd = self._unshare() + [
+            "env", "TAR_OPTIONS=--no-same-owner", f"DEBOOTSTRAP_DIR={db_dir}",
+            str(script), "--no-check-gpg", "--foreign", "--variant=minbase",
+            f"--arch={self.arch}", self.series, str(self.root), self.mirror,
+        ]
+        rc, out, err = run(cmd)
+        if rc != 0:
+            raise RuntimeError("debootstrap first stage failed:\n" + tail(err or out, 2000))
+        self._prepare_devices()
+        if self.use_preload:
+            self._build_preload()
+        if not (self.root / "debootstrap" / "debootstrap").is_file():
+            shutil.copytree(db_dir, self.root / "debootstrap", dirs_exist_ok=True)
+            shutil.copy2(script, self.root / "debootstrap" / "debootstrap")
+        rc, out, err = self.run(
+            ["/debootstrap/debootstrap", "--second-stage"],
+            env={"DEBOOTSTRAP_DIR": "/debootstrap"}, preload=self.use_preload,
+        )
+        if rc != 0:
+            raise RuntimeError("debootstrap second stage failed:\n" + tail(err or out, 2000))
+        shutil.rmtree(self.root / "debootstrap", ignore_errors=True)
+
+    def _finish_bootstrap(self, say=print) -> None:
+        self._write_config()
+        self._prepare_devices()
         if self.use_preload:
             self._build_preload()
         rc, out, err = self.run(self.apt("update"), preload=self.use_preload)
@@ -595,6 +660,38 @@ class CleanChroot:
             json.dumps({"series": self.series, "arch": self.arch, "mirror": self.mirror}) + "\n", encoding="utf-8"
         )
         say("      Clean chroot ready.")
+
+    def bootstrap(self, say=print) -> bool:
+        """Create and fill the chroot if it does not exist. Return True when created."""
+        if self.exists():
+            return False
+        say(f"      Creating clean chroot at {self.root} ...")
+        try:
+            url = self._base_image_url()
+        except RuntimeError as exc:
+            if not self.series:
+                raise
+            say(f"      {exc}")
+            say("      Ubuntu base image not found; using debootstrap instead.")
+            self._bootstrap_debootstrap(say)
+            self._finish_bootstrap(say)
+            return True
+        say(f"      Downloading {url.rsplit('/', 1)[-1]} ...")
+        self.root.parent.mkdir(parents=True, exist_ok=True)
+        tarball = self.root.parent / f".ubuntu-base-{self.series}-{self.arch}.tar.gz"
+        try:
+            with urllib.request.urlopen(url, timeout=180) as resp, open(tarball, "wb") as fh:
+                shutil.copyfileobj(resp, fh)
+        except (urllib.error.URLError, OSError) as exc:
+            raise RuntimeError(f"Could not download the Ubuntu base image: {exc}") from exc
+        if self.root.exists():
+            shutil.rmtree(self.root)
+        self.root.mkdir(parents=True)
+        rc, out, err = run(["tar", "-xzf", str(tarball), "-C", str(self.root)])
+        tarball.unlink(missing_ok=True)
+        if rc != 0:
+            raise RuntimeError("Could not extract the Ubuntu base image: " + tail(err or out, 800))
+        self._finish_bootstrap(say)
         return True
 
     def apt_update(self) -> None:

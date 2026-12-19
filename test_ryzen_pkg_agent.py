@@ -12,8 +12,8 @@ from unittest import mock
 import check_launchpad_fallback as lp
 import cve_patch
 from ryzen_pkg_agent import (
-    ChrootLock, CleanChroot, DebianOptimizerAgent, compare_timings, launchpad_deb_url_allowed,
-    parse_apt_changes, parse_dep_specs, sanitize_flags,
+    ChrootLock, CleanChroot, DebianOptimizerAgent, compare_timings, debootstrap_package_file,
+    launchpad_deb_url_allowed, parse_apt_changes, parse_dep_specs, sanitize_flags,
 )
 
 
@@ -513,6 +513,35 @@ class ChrootJournalTest(unittest.TestCase):
         self.assertFalse((self.root / ".ryzen-build-deps-debs").exists())
 
 
+class DebootstrapFallbackTest(unittest.TestCase):
+    def test_finds_debootstrap_in_packages_file(self):
+        text = (
+            "Package: other\nFilename: pool/main/o/other.deb\n\n"
+            "Package: debootstrap\nVersion: 1.0.140\n"
+            "Filename: pool/main/d/debootstrap/debootstrap_1.0.140_all.deb\n"
+        )
+        self.assertEqual(
+            debootstrap_package_file(text),
+            "pool/main/d/debootstrap/debootstrap_1.0.140_all.deb",
+        )
+        self.assertIsNone(debootstrap_package_file("Package: other\nFilename: x\n"))
+
+    def test_bootstrap_uses_debootstrap_when_base_image_is_missing(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "sysroot" / "plucky-amd64"
+        chroot = CleanChroot(
+            root, "plucky", "http://archive.ubuntu.com/ubuntu", "amd64", Path(tmp.name) / "state"
+        )
+        with mock.patch.object(chroot, "_base_image_url",
+                               side_effect=RuntimeError("No Ubuntu base image")), \
+             mock.patch.object(chroot, "_bootstrap_debootstrap") as debootstrap, \
+             mock.patch.object(chroot, "_finish_bootstrap") as finish:
+            self.assertTrue(chroot.bootstrap(say=lambda *_: None))
+        debootstrap.assert_called_once()
+        finish.assert_called_once()
+
+
 class LaunchpadFallbackCheckTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -564,6 +593,96 @@ class LaunchpadFallbackCheckTest(unittest.TestCase):
         with mock.patch.object(lp, "run", return_value=(0, "", "")):
             candidate = lp.choose_candidate(agent, baseline)
         self.assertEqual(candidate, ("good", "1.0", "2.0", {"2.0"}))
+
+    def test_chroot_series_prefers_marker_file(self):
+        root = self.root / "chroot"
+        root.mkdir()
+        (root / ".ryzen-chroot").write_text(json.dumps({"series": "plucky"}), encoding="utf-8")
+        chroot = mock.Mock(series="noble", root=root)
+        self.assertEqual(lp.chroot_series(chroot), "plucky")
+
+    def test_superseded_versions_filters_pockets_and_sorts(self):
+        entries = {"entries": [
+            {"binary_package_version": "2.0", "pocket": "Updates"},
+            {"binary_package_version": "1.0", "pocket": "Release"},
+            {"binary_package_version": "3.0", "pocket": "Proposed"},
+            {"binary_package_version": "2.0", "pocket": "Security"},
+        ]}
+        chroot = mock.Mock(series="plucky", arch="amd64", root=None)
+        with mock.patch.object(cve_patch, "http_get", return_value=json.dumps(entries).encode()) as get:
+            self.assertEqual(lp.superseded_versions(chroot, "libfoo"), ["1.0", "2.0"])
+        url = get.call_args.args[0]
+        self.assertIn("binary_name=libfoo", url)
+        self.assertIn("status=Superseded", url)
+        self.assertIn("plucky%2Famd64", url)
+
+    def test_superseded_versions_fails_when_launchpad_is_unreachable(self):
+        chroot = mock.Mock(series="plucky", arch="amd64", root=None)
+        with mock.patch.object(cve_patch, "http_get", return_value=None):
+            with self.assertRaises(lp.CheckFailure):
+                lp.superseded_versions(chroot, "libfoo")
+
+    def test_check_old_deb_available_requires_file_and_cleans_temp(self):
+        chroot = mock.Mock(arch="amd64")
+        chroot.download_old_deb.return_value = None
+        with self.assertRaises(lp.CheckFailure):
+            lp.check_old_deb_available(chroot, "hello", "1.0", self.root)
+        path = self.root / "hello_1.0_amd64.deb"
+        path.write_bytes(b"deb")
+        chroot.download_old_deb.return_value = path
+        with mock.patch.object(lp, "check_deb", return_value=(3, "amd64")) as check:
+            lp.check_old_deb_available(chroot, "hello", "1.0", self.root)
+        check.assert_called_once_with(path, "hello", "1.0", "amd64")
+        self.assertEqual(list(self.root.glob("preflight-*")), [])
+
+    def test_setup_old_version_installs_from_launchpad(self):
+        work = self.root / "work"
+        work.mkdir()
+        chroot_root = self.root / "chroot"
+        (chroot_root / "tmp").mkdir(parents=True)
+        versions = {"good": "2.0"}
+
+        class Chroot:
+            root = chroot_root
+            series = "plucky"
+            arch = "amd64"
+            use_preload = False
+
+            def available_versions(self, names):
+                return {"good": {"2.0"}}
+
+            def apt(self, *args):
+                return ["apt-get", *args]
+
+            def download_old_deb(self, name, old, dest_dir):
+                dest = dest_dir / f"{name}_{old}_amd64.deb"
+                dest.write_bytes(b"deb")
+                return dest
+
+            def run(self, cmd, **kwargs):
+                if cmd[-1] == "/tmp/good_1.0_amd64.deb":
+                    if "-y" in cmd:
+                        versions["good"] = "1.0"
+                        return 0, "Setting up good (1.0) ...\n", ""
+                    return 0, "Inst good [2.0] (1.0 Ubuntu:test [amd64])\n", ""
+                if cmd[-1] == "good=2.0":
+                    return 0, "Inst good [1.0] (2.0 Ubuntu:test [amd64])\n", ""
+                return 1, "", "unexpected command"
+
+            def package_versions(self):
+                return dict(versions)
+
+        agent = mock.Mock(chroot=Chroot())
+        with mock.patch.object(lp, "superseded_versions", return_value=["1.0"]), \
+             mock.patch.object(cve_patch, "dpkg_compare", return_value=True), \
+             mock.patch.object(lp, "run", return_value=(0, "", "")), \
+             mock.patch.object(lp, "check_deb", return_value=(3, "amd64")):
+            candidate, test_baseline = lp.setup_old_version(agent, {"good": "2.0"}, work)
+        self.assertEqual(candidate, ("good", "1.0", "2.0", {"2.0"}))
+        self.assertEqual(test_baseline, {"good": "1.0"})
+        self.assertEqual(versions["good"], "1.0")
+        self.assertFalse((work / "setup-debs").exists())
+        self.assertFalse((chroot_root / "tmp" / "good_1.0_amd64.deb").exists())
 
 
 class DownloadOldDebTest(unittest.TestCase):

@@ -87,6 +87,10 @@ silently using a host library, and the `.deb` cannot link to host-only files.
 1. If the chroot directory does not exist, the agent downloads the official Ubuntu
    base image for this release from `cdimage.ubuntu.com/ubuntu-base` (about 30 MB).
    The release name comes from `/etc/os-release`. The chroot is cached and reused.
+   When a release has no base image on `cdimage.ubuntu.com` (for example Ubuntu
+   25.04), the agent downloads `debootstrap` from the Ubuntu mirror and builds the
+   base root file system with `debootstrap --variant=minbase` instead. It needs no
+   root access, like the base-image path.
 2. It writes APT sources (main, universe, updates, security, with `deb-src`) and
    installs the toolchain: compilers, debhelper, fakeroot, quilt, dpkg-repack, ccache,
    mold, lld, cmake, meson, Rust, and friends.
@@ -259,12 +263,15 @@ python3 check_build_deps_cleanup.py --sysroot /path/to/chroot
 
 `check_launchpad_fallback.py` is a chroot-backed self-check for the real
 Launchpad download fallback. It finds a package in the chroot whose installed
-version is no longer in the APT repositories, writes a Build-Depends journal
-that marks the old version as changed with no saved backup, and then upgrades
-the package to an APT version. Cleanup must fail the APT restore, download the
-old `.deb` from Launchpad, check its package data, install it, and remove the
-journal and backup folder. The check changes the chroot while it runs and needs
-network access to Launchpad. Run it on a host with a prepared chroot:
+version is no longer in the APT repositories. If the chroot is fresh and has no
+such package, the check first installs an older version of a package from
+Launchpad, then puts it back at the end. Before the upgrade, it checks that
+Launchpad still has the old `.deb`. It writes a Build-Depends journal that
+marks the old version as changed with no saved backup, then upgrades the
+package to an APT version. Cleanup must fail the APT restore, download the old
+`.deb` from Launchpad, check its package data, install it, and remove the
+journal and backup folder. The check needs network access to Launchpad. Run it
+on a host with a prepared chroot:
 
 ```bash
 python3 check_launchpad_fallback.py --sysroot /path/to/chroot
