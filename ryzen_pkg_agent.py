@@ -2088,6 +2088,43 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
         lines.append("};")
         return "\n".join(lines) + "\n"
 
+    def sbuild_chroot_tarball(self) -> Path | None:
+        """Find the sbuild unshare chroot tarball for the current release and arch."""
+        dist = getattr(self, "series", None)
+        if not dist:
+            return None
+        arch = host_deb_arch()
+        cache = Path(os.environ.get("HOME") or Path.home()) / ".cache" / "sbuild"
+        bases = (f"{dist}-{arch}-sbuild", f"{dist}-sbuild", f"{dist}-{arch}", dist)
+        suffixes = (
+            ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz",
+            ".tar.bz2", ".tbz", ".tar.zst", ".tar.lz", ".tlz",
+        )
+        for base in bases:
+            for suffix in suffixes:
+                candidate = cache / f"{base}{suffix}"
+                if candidate.is_file():
+                    return candidate
+        return None
+
+    def require_sbuild_chroot_tarball(self) -> Path | None:
+        """Stop early when the sbuild unshare chroot tarball is missing."""
+        tarball = self.sbuild_chroot_tarball()
+        if tarball is not None or not getattr(self, "series", None):
+            return tarball
+        dist = self.series
+        arch = host_deb_arch()
+        cache = Path(os.environ.get("HOME") or Path.home()) / ".cache" / "sbuild"
+        target = cache / f"{dist}-{arch}.tar.gz"
+        raise RuntimeError(
+            f"Missing sbuild unshare chroot tarball for {dist}-{arch} in {cache}. "
+            f"Expected {dist}-{arch}, {dist}-{arch}-sbuild, {dist}, or {dist}-sbuild "
+            "with a .tar, .tar.gz, .tar.xz, or .tar.zst suffix. "
+            "Create it with: sbuild-createchroot --chroot-mode=unshare "
+            f"--make-sbuild-tarball={target} {dist} \"$(mktemp -d)\" "
+            "http://archive.ubuntu.com/ubuntu. Or use --builder dpkg."
+        )
+
     def build_command(self, env: dict[str, str]) -> tuple[list[str], dict[str, str]]:
         tool = self.builder_tool()
         if tool == "sbuild":
@@ -2097,6 +2134,7 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
                     "sbuild was requested with --builder sbuild, but it is not installed. "
                     "Install sbuild, or use --builder dpkg."
                 )
+            self.require_sbuild_chroot_tarball()
             config = self.pkg_work / "sbuild.conf"
             self.write_redacted_text(config, self.sbuild_config_text(env))
             cmd = [exe, "--batch", "--chroot-mode=unshare"]

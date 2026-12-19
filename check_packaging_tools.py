@@ -173,7 +173,13 @@ def main() -> int:
             write_wrapper(bin_dir, "perf", PERF_WRAPPER)
 
             old_path = os.environ.get("PATH", "")
+            old_home = os.environ.get("HOME")
+            fake_home = root / "home"
+            tarball = fake_home / ".cache" / "sbuild" / f"noble-{host_deb_arch()}.tar.gz"
+            tarball.parent.mkdir(parents=True, exist_ok=True)
+            tarball.write_bytes(b"fake chroot")
             os.environ["PATH"] = f"{bin_dir}:{old_path}"
+            os.environ["HOME"] = str(fake_home)
             try:
                 work = root / "work"
                 repo = root / "repo"
@@ -256,6 +262,10 @@ def main() -> int:
                 print("PASS: perf stat fallback ran when pperf sampler was missing", flush=True)
             finally:
                 os.environ["PATH"] = old_path
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
     except (CheckFailure, OSError, RuntimeError, ValueError) as exc:
         print(f"FAIL: {exc}", flush=True)
         return 1

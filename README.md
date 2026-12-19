@@ -227,7 +227,11 @@ The agent uses these packaging and profiling tools when they are available:
   if it is installed. The agent writes `sbuild.conf` with the tuned compiler and
   linker flags and passes it through `SBUILD_CONFIG`. `--builder sbuild` forces
   `sbuild` and requires `--sandbox host`; `--builder dpkg` keeps
-  `dpkg-buildpackage`. A build in the managed clean chroot uses
+  `dpkg-buildpackage`. Before it writes `sbuild.conf`, the agent checks for the
+  unshare chroot tarball in `~/.cache/sbuild/`. It looks for the release and
+  architecture name (for example `noble-amd64.tar.gz`, `.tar.xz`, `.tar.zst`,
+  or a `-sbuild` name) and stops with a clear error and setup command if the
+  tarball is missing. A build in the managed clean chroot uses
   `dpkg-buildpackage` inside that chroot. `setup_toolchain.sh`
   installs `sbuild`, `mmdebstrap`, and `uidmap`.
 - `reprepro`: after a successful build, the agent publishes the built `.deb`

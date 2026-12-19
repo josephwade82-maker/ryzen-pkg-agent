@@ -26,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from ryzen_pkg_agent import DebianOptimizerAgent, parse_args
+from ryzen_pkg_agent import DebianOptimizerAgent, host_deb_arch, os_release_field, parse_args
 
 PKG = "pipecheck"
 PLAN = {
@@ -354,11 +354,17 @@ def main() -> int:
     server.requests = []
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    fake_home = work / "home"
+    series = os_release_field("VERSION_CODENAME") or "noble"
+    tarball = fake_home / ".cache" / "sbuild" / f"{series}-{host_deb_arch()}.tar.gz"
+    tarball.parent.mkdir(parents=True, exist_ok=True)
+    tarball.write_bytes(b"fake chroot")
     env = {
         "LLM_API_KEY": "offline-test-key",
         "LLM_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
         "LLM_MODEL": "fake-model",
         "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "HOME": str(fake_home),
     }
     argv = ["--package", PKG, "--arch", args.arch, "--unattended", "--no-check",
             "--sandbox", "chroot", "--max-retries", "1", "--benchmark-cmd", "pipecheck",

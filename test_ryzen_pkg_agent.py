@@ -977,7 +977,12 @@ class PackagingToolsTest(unittest.TestCase):
             "DEB_BUILD_OPTIONS": "parallel=2",
             "LLM_API_KEY": "sk-secret-do-not-copy",
         }
-        with mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value="/usr/bin/sbuild"), \
+        tarball_dir = self.root / ".cache" / "sbuild"
+        tarball_dir.mkdir(parents=True)
+        (tarball_dir / "noble-amd64.tar.gz").write_bytes(b"fake chroot")
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}), \
+             mock.patch.object(ryzen_pkg_agent, "host_deb_arch", return_value="amd64"), \
+             mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value="/usr/bin/sbuild"), \
              mock.patch.object(ryzen_pkg_agent, "run", return_value=(0, "built", "")) as run_mock:
             ok, _ = self.agent.build(env, 1)
         self.assertTrue(ok)
@@ -995,6 +1000,30 @@ class PackagingToolsTest(unittest.TestCase):
         self.assertNotIn("sk-secret-do-not-copy", text)
         self.assertEqual(self.agent.success_log, self.pkg_work / "build-1.log")
         self.assertTrue((self.pkg_work / "build-1.log").is_file())
+
+    def test_sbuild_requires_unshare_chroot_tarball(self):
+        self.agent.args.builder = "sbuild"
+        env = {"DEB_CFLAGS_APPEND": "-O3 -march=native"}
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}), \
+             mock.patch.object(ryzen_pkg_agent, "host_deb_arch", return_value="amd64"), \
+             mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value="/usr/bin/sbuild"), \
+             mock.patch.object(ryzen_pkg_agent, "run") as run_mock:
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Missing sbuild unshare chroot tarball for noble-amd64.*sbuild-createchroot",
+            ):
+                self.agent.build_command(env)
+            run_mock.assert_not_called()
+            self.assertFalse((self.pkg_work / "sbuild.conf").exists())
+
+            tarball = self.root / ".cache" / "sbuild" / "noble-amd64.tar.zst"
+            tarball.parent.mkdir(parents=True)
+            tarball.write_bytes(b"fake chroot")
+            cmd, run_env = self.agent.build_command(env)
+            self.assertEqual(cmd[0], "/usr/bin/sbuild")
+            self.assertIn("--chroot-mode=unshare", cmd)
+            self.assertTrue((self.pkg_work / "sbuild.conf").is_file())
+            self.assertEqual(run_env["SBUILD_CONFIG"], str(self.pkg_work / "sbuild.conf"))
 
     def test_builder_env_must_be_valid(self):
         with mock.patch.dict(os.environ, {"RYZEN_BUILDER": "bogus"}), \
