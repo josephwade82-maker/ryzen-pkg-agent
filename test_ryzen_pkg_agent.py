@@ -526,6 +526,23 @@ class DebootstrapFallbackTest(unittest.TestCase):
         )
         self.assertIsNone(debootstrap_package_file("Package: other\nFilename: x\n"))
 
+    def test_base_image_url_picks_newest_point_release(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = CleanChroot(
+            Path(tmp.name) / "sysroot" / "resolute-amd64", "resolute",
+            "http://archive.ubuntu.com/ubuntu", "amd64", Path(tmp.name) / "state",
+        )
+        html = (
+            '<a href="ubuntu-base-26.04-base-amd64.tar.gz">old</a>'
+            '<a href="ubuntu-base-26.04.1-base-amd64.tar.gz">new</a>'
+        )
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.read.return_value = html.encode()
+        with mock.patch("ryzen_pkg_agent.urllib.request.urlopen", return_value=resp):
+            url = chroot._base_image_url()
+        self.assertTrue(url.endswith("/ubuntu-base-26.04.1-base-amd64.tar.gz"))
+
     def test_bootstrap_uses_debootstrap_when_base_image_is_missing(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

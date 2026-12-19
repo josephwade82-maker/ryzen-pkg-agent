@@ -514,7 +514,12 @@ class CleanChroot:
                 f"No Ubuntu base image for {self.series}/{self.arch} at {base}. "
                 "Use --sysroot with a ready chroot, or --sandbox host."
             )
-        latest = max(names, key=lambda n: tuple(int(x) for x in re.findall(r"\d+", n)))
+        def version_key(name: str) -> tuple[int, ...]:
+            # Compare only the release version, not digits from the arch name.
+            match = re.search(r"ubuntu-base-([0-9.]+)-base-", name)
+            return tuple(int(part) for part in match.group(1).split(".")) if match else ()
+
+        latest = max(names, key=version_key)
         return base + latest
 
     def _write_config(self) -> None:
