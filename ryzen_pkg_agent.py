@@ -2471,6 +2471,7 @@ Reply with the diff only."""
             },
             "build_flags": build_flags,
             "benchmark": stages.get("benchmark"),
+            "performance_profile": stages.get("pperf"),
         }
 
     def write_provenance_manifest(self) -> Path:
@@ -2493,6 +2494,53 @@ Reply with the diff only."""
         if rc != 0 or not text:
             return None, f"{Path(exe).name} --version failed (exit code {rc})"
         return text, ""
+
+    def pperf_tool(self) -> tuple[str, str] | None:
+        """Return ("perf", path). In this project, pperf means Linux perf."""
+        path = shutil.which("perf")
+        return ("perf", path) if path else None
+
+    def run_pperf(self) -> None:
+        """Profile the tuned benchmark command with Linux perf stat."""
+        cmd = getattr(self.args, "benchmark_cmd", None)
+        bench = self.state.get("stages", {}).get("benchmark", {})
+        if (not cmd or self.extract_dir is None or not isinstance(bench, dict)
+                or bench.get("error") or not bench.get("verdict")):
+            return
+        found = self.pperf_tool()
+        print("[profile] Profiling the tuned benchmark command...")
+        if not found:
+            print("      perf is not installed. Skipping the profile.")
+            self.state["stages"]["pperf"] = {
+                "available": False, "skipped": "perf not installed",
+            }
+            return
+        name, exe = found
+        try:
+            tokens = shlex.split(cmd)
+        except ValueError:
+            tokens = cmd.split()
+        extract_dir = self.extract_dir
+        env = os.environ.copy()
+        env["PATH"] = f"{extract_dir / 'usr' / 'bin'}:{extract_dir / 'bin'}:" + env.get(
+            "PATH", self.system_path()
+        )
+        log = self.pkg_work / "perf.log"
+        args = [
+            exe, "stat", "-e", "cycles,instructions,branches,branch-misses",
+            "--", *tokens,
+        ]
+        rc, out, err = run(args, cwd=self.pkg_work, env=env)
+        self.write_redacted_text(log, out + "\n" + err)
+        stage = {
+            "available": True, "tool": name, "executable": exe, "command": cmd,
+            "ok": rc == 0, "exit_code": rc, "log": str(log),
+        }
+        self.state["stages"]["pperf"] = stage
+        if rc == 0:
+            print(f"      Profile saved: {log}")
+        else:
+            print(f"      Profile failed (exit code {rc}). Log: {log}")
 
     def benchmark_skip(self, cmd: str, error: str, stock_version: str | None = None,
                        tuned_version: str | None = None) -> None:
@@ -2747,6 +2795,7 @@ Reply with the diff only."""
                 raise RuntimeError("Tests failed on the tuned build. Logs: " + logs)
             self.check_flags()
             self.benchmark()
+            self.run_pperf()
             manifest_path = self.write_provenance_manifest()
             self.save_state()
             if self.state.get("cve_patched"):

@@ -118,6 +118,13 @@ def format_review(deb: Path, manifest: dict, metadata: dict[str, str],
             value = bench.get(key)
             if isinstance(value, (int, float)):
                 lines.append(f"  {key}: {value * 1000:.2f} ms")
+
+    profile = manifest.get("performance_profile")
+    if isinstance(profile, dict):
+        lines.append("Performance profile:")
+        for key in ("available", "tool", "ok", "skipped", "log", "data"):
+            if profile.get(key) not in (None, ""):
+                lines.append(f"  {key}: {profile[key]}")
     return lines
 
 

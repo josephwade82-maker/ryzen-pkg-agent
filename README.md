@@ -227,6 +227,13 @@ The agent uses these packaging and profiling tools when they are available:
   `sbuild`; `--builder dpkg` keeps `dpkg-buildpackage`. A build in the managed
   clean chroot uses `dpkg-buildpackage` inside that chroot. `setup_toolchain.sh`
   installs `sbuild`, `mmdebstrap`, and `uidmap`.
+- `pperf`: in this project, `pperf` means **Linux perf**. After a successful
+  benchmark, the agent runs `perf stat -e cycles,instructions,branches,branch-misses
+  -- <command>` for the tuned command and saves the output to `perf.log`. If
+  `perf` is not installed, the profile stage is skipped. The EECS-NTNU `pperf`
+  profiler is not used. Install `linux-tools-generic` (Ubuntu) or `linux-perf`
+  (Debian) to enable the profile. The profile and repository results are
+  recorded in `state.json` and `provenance.json`.
 
 ## What the agent changes
 
