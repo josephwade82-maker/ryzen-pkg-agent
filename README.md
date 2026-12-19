@@ -27,6 +27,7 @@ use **Ubuntu 26.04 LTS** instead. The scripts also work there (GCC 15.2, LLVM 21
 | `check_launchpad_fallback.py` | Self-check: cleanup restores an old package version with a real Launchpad download when APT no longer offers it. |
 | `check_chroot.py` | Self-check runner: runs the test gate, full pipeline, CVE sandbox, Build-Depends cleanup, and Launchpad fallback checks in order. |
 | `check_benchmark_real.py` | Benchmark check: runs the agent benchmark with a real `hyperfine` binary and a tiny compiled C program. |
+| `check_packaging_tools.py` | Self-check: runs the sbuild, reprepro, and Linux perf (`pperf`) paths with small executable wrappers. |
 | `verify_provenance.py` | Checks a built `.deb` against `provenance.json` and prints the review details. |
 | `check_releases.py` | Release check runner: builds or reuses a chroot for each supported Ubuntu release and runs `check_chroot.py` on each one. |
 

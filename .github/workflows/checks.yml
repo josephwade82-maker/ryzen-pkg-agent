@@ -17,6 +17,8 @@ jobs:
         run: python3 -m unittest discover -s . -p 'test_*.py'
       - name: Run offline pipeline check
         run: sudo env PYTHONDONTWRITEBYTECODE=1 python3 check_pipeline.py --work-dir /tmp/ryzen-pipeline-check --arch native
+      - name: Run packaging tool self-check
+        run: env PYTHONDONTWRITEBYTECODE=1 python3 check_packaging_tools.py
 
   docker:
     runs-on: ubuntu-latest
