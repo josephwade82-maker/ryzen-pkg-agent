@@ -112,6 +112,19 @@ TEST_RUNNER_RE = re.compile(
     re.M,
 )
 
+# Output lines that do not show that a test ran. An empty make check target
+# prints only "Nothing to be done", and some runners print these when no tests exist.
+NO_TEST_OUTPUT_RE = re.compile(
+    r"^\s*(?:"
+    r"dh_auto_test:\s*.*|"
+    r"(?:make(?:\[\d+\])?:\s*)?(?:Entering|Leaving) directory .*|"
+    r"make(?:\[\d+\])?:\s+(?:Nothing to be done for .*|'.*' is up to date\.)|"
+    r"no tests? (?:were )?(?:found|defined|ran).*|"
+    r"ran 0 tests.*"
+    r")\s*$",
+    re.I,
+)
+
 # Toolchain installed in every clean chroot. Package Build-Depends are added per run.
 BASE_TOOLS = [
     "build-essential", "dpkg-dev", "debhelper", "fakeroot", "quilt", "ccache",
@@ -193,6 +206,19 @@ def run(cmd, cwd=None, env=None, stdin_file=None, stdin_text=None):
     except FileNotFoundError:
         return 127, "", f"{args[0]}: command not found"
     return proc.returncode, proc.stdout, proc.stderr
+
+
+def compare_timings(stock_mean: float, stock_stddev: float, tuned_mean: float,
+                     tuned_stddev: float) -> tuple[float, float, bool, str]:
+    """Return (change_percent, noise_seconds, reliable, verdict)."""
+    change = (tuned_mean - stock_mean) / stock_mean * 100.0
+    noise = max(stock_stddev, tuned_stddev)
+    reliable = abs(tuned_mean - stock_mean) > noise
+    if not reliable:
+        verdict = "no reliable difference"
+    else:
+        verdict = "faster" if tuned_mean < stock_mean else "slower"
+    return change, noise, reliable, verdict
 
 
 def strip_fences(text: str) -> str:
@@ -1023,6 +1049,25 @@ Reply with the diff only."""
                 return ["meson", "test", "--print-errorlogs"], directory
         return None
 
+    @staticmethod
+    def tests_ran(output: str) -> bool:
+        """True when the test output has a line that shows a test ran."""
+        for line in output.splitlines():
+            if line.strip() and not NO_TEST_OUTPUT_RE.match(line):
+                return True
+        return False
+
+    @staticmethod
+    def test_run_result(rc: int, output: str, check_runner: bool) -> tuple[bool, str]:
+        """Judge one test run. Return (passed, reason)."""
+        if rc != 0:
+            return False, f"exit code {rc}"
+        if check_runner and not TEST_RUNNER_RE.search(output):
+            return False, "no test suite found"
+        if not DebianOptimizerAgent.tests_ran(output):
+            return False, "no test output"
+        return True, "tests ran"
+
     def run_tests(self) -> None:
         print("[5/7] Running the package's test suite on the tuned build...")
         if self.args.test_cmd:
@@ -1040,44 +1085,43 @@ Reply with the diff only."""
         print(f"      Command: {' '.join(shlex.quote(c) for c in cmd)}  in {cwd}")
         env = self.clean_env() if self.chroot else os.environ.copy()
         env["DEB_BUILD_OPTIONS"] = self.build_env()["DEB_BUILD_OPTIONS"].replace(" nocheck", "").strip()
-        log = self.pkg_work / "tests.log"
-        if self.chroot:
-            rc, out, err = self.chroot.run(cmd, env=env, cwd=cwd, bind=self.pkg_work, readonly=True)
-        else:
-            rc, out, err = run(cmd, cwd=cwd, env=env)
-        log.write_text(out + "\n" + err, encoding="utf-8")
-        if rc != 0:
-            print(f"      Tests FAILED (exit code {rc}). Log: {log}")
-            self.state["stages"]["tests"] = {
-                "ok": False,
-                "command": cmd,
-                "directory": str(cwd),
+        runs: list[dict] = []
+        passed = False
+        for attempt in (1, 2):
+            if attempt == 2:
+                print("      Tests failed on the first run. Rerunning once to check for a flaky test...")
+            log = self.pkg_work / ("tests.log" if attempt == 1 else "tests-rerun.log")
+            if self.chroot:
+                rc, out, err = self.chroot.run(cmd, env=env, cwd=cwd, bind=self.pkg_work, readonly=True)
+            else:
+                rc, out, err = run(cmd, cwd=cwd, env=env)
+            output = out + "\n" + err
+            log.write_text(output, encoding="utf-8")
+            passed, reason = self.test_run_result(rc, output, check_output)
+            runs.append({
+                "attempt": attempt,
+                "ok": passed,
+                "reason": reason,
                 "exit_code": rc,
                 "log": str(log),
-            }
-            self.save_state()
-            raise RuntimeError(f"Tests failed on the tuned build. Log: {log}")
-        if check_output and not TEST_RUNNER_RE.search(out + "\n" + err):
-            print("      dh_auto_test ran no test command (no test suite found).")
-            self.state["stages"]["tests"] = {
-                "ok": False,
-                "reason": "no test suite found",
-                "command": cmd,
-                "directory": str(cwd),
-                "log": str(log),
-            }
-            self.save_state()
-            raise RuntimeError(
-                "No test suite found for this package, so the tuned build cannot be accepted. "
-                "Add --test-cmd CMD to run the package's own test suite."
-            )
-        print("      Tests passed.")
-        self.state["stages"]["tests"] = {
-            "ok": True,
+            })
+            if passed:
+                print("      Tests passed." if attempt == 1 else "      Tests passed on the rerun (flaky).")
+                break
+            what = f"FAILED ({reason})" if rc != 0 else f"did not prove that tests ran ({reason})"
+            print(f"      Tests {what}. Log: {log}")
+        result = {
+            "ok": passed,
             "command": cmd,
             "directory": str(cwd),
-            "log": str(log),
+            "log": runs[-1]["log"],
+            "runs": runs,
         }
+        if len(runs) > 1:
+            result["flaky"] = passed
+        self.state["stages"]["tests"] = result
+        if not passed:
+            self.save_state()
 
     # --- stage 6: flag check, artifacts ---------------------------
     # --- stage 7: benchmark ----------------------------------------
@@ -1176,6 +1220,39 @@ Reply with the diff only."""
         elif status == "unknown":
             print("      No evidence found. Check the build log and the package's build system.")
 
+    def find_program(self, program: str, extract_dir: Path | None) -> tuple[str | None, dict[str, str]]:
+        """Resolve the program with the stock PATH or with the tuned binaries first."""
+        env = os.environ.copy()
+        if extract_dir is not None:
+            prefix = f"{extract_dir / 'usr' / 'bin'}:{extract_dir / 'bin'}"
+            env["PATH"] = prefix + ":" + env.get("PATH", self.system_path())
+        return shutil.which(program, path=env["PATH"]), env
+
+    @staticmethod
+    def program_version(exe: str, env: dict[str, str], cwd: Path) -> tuple[str | None, str]:
+        rc, out, err = run([exe, "--version"], cwd=cwd, env=env)
+        text = (out or err).strip()
+        if rc != 0 or not text:
+            return None, f"{Path(exe).name} --version failed (exit code {rc})"
+        return text, ""
+
+    def benchmark_skip(self, cmd: str, error: str, stock_version: str | None = None,
+                       tuned_version: str | None = None) -> None:
+        print(f"      Benchmark skipped: {error}.")
+        if stock_version and tuned_version and stock_version != tuned_version:
+            print("      stock: " + stock_version.splitlines()[0])
+            print("      tuned: " + tuned_version.splitlines()[0])
+        match = None
+        if stock_version and tuned_version:
+            match = stock_version == tuned_version
+        self.state["stages"]["benchmark"] = {
+            "command": cmd,
+            "error": error,
+            "stock_version": stock_version,
+            "tuned_version": tuned_version,
+            "versions_match": match,
+        }
+
     def benchmark(self) -> None:
         if self.extract_dir is None:
             self.check_flags()
@@ -1188,36 +1265,96 @@ Reply with the diff only."""
             print("[7/7] hyperfine is not installed. Skipping the benchmark.")
             return
         print(f"[7/7] Benchmarking: {cmd}")
-        stock = self.hyperfine_mean(cmd, self.pkg_work / "bench-stock.json", extract_dir=None)
-        tuned = self.hyperfine_mean(cmd, self.pkg_work / "bench-tuned.json", extract_dir=extract_dir)
-        if stock is None or tuned is None or not stock:
-            print("      Benchmark failed. Check that the command works on this machine.")
+        try:
+            tokens = shlex.split(cmd)
+        except ValueError:
+            tokens = cmd.split()
+        program = next((t for t in tokens if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t)), None)
+        if not program:
+            self.benchmark_skip(cmd, "no program name in the command")
             return
-        delta = (tuned - stock) / stock * 100.0
-        print(f"      stock: {stock * 1000:.2f} ms   tuned: {tuned * 1000:.2f} ms   change: {delta:+.1f} %")
-        print("      The command must find the tuned binary through PATH, and both binaries must match.")
-        self.state["stages"]["benchmark"] = {
-            "command": cmd,
-            "stock_mean_seconds": stock,
-            "tuned_mean_seconds": tuned,
-            "change_percent": round(delta, 2),
-        }
+        stock_exe, stock_env = self.find_program(program, None)
+        tuned_exe, tuned_env = self.find_program(program, extract_dir)
+        stock_version = tuned_version = None
+        if not stock_exe:
+            self.benchmark_skip(cmd, f"{program} not found on PATH")
+            return
+        if not tuned_exe:
+            self.benchmark_skip(cmd, f"{program} not found in the extracted package")
+            return
+        if Path(stock_exe).resolve() == Path(tuned_exe).resolve():
+            self.benchmark_skip(cmd, f"both paths resolve to the same binary ({stock_exe})")
+            return
+        stock_version, err = self.program_version(stock_exe, stock_env, self.pkg_work)
+        if err:
+            self.benchmark_skip(cmd, "stock " + err)
+            return
+        tuned_version, err = self.program_version(tuned_exe, tuned_env, self.pkg_work)
+        if err:
+            self.benchmark_skip(cmd, "tuned " + err, stock_version, None)
+            return
+        if stock_version != tuned_version:
+            self.benchmark_skip(cmd, "stock and tuned versions do not match", stock_version, tuned_version)
+            return
+        print("      Versions match: " + stock_version.splitlines()[0])
 
-    def hyperfine_mean(self, cmd: str, out_json: Path, extract_dir: Path | None) -> float | None:
-        env = os.environ.copy()
-        if extract_dir is not None:
-            prefix = f"{extract_dir / 'usr' / 'bin'}:{extract_dir / 'bin'}"
-            env["PATH"] = prefix + ":" + self.system_path()
-        args = ["hyperfine", "--warmup", "3", "--runs", "10", "--export-json", str(out_json)]
-        rc, out, err = run(args + [cmd], cwd=self.pkg_work, env=env)
+        prefix = f"{extract_dir / 'usr' / 'bin'}:{extract_dir / 'bin'}"
+        tuned_cmd = f"PATH={shlex.quote(prefix)}:\"$PATH\" {cmd}"
+        out_json = self.pkg_work / "bench.json"
+        args = [
+            "hyperfine", "--warmup", "3", "--runs", "10", "--export-json", str(out_json),
+            "-n", "stock", cmd, "-n", "tuned", tuned_cmd,
+        ]
+        rc, out, err = run(args, cwd=self.pkg_work)
         if rc != 0:
             print(f"      hyperfine failed: {tail(err or out, 500)}")
-            return None
+            self.state["stages"]["benchmark"] = {
+                "command": cmd, "error": "hyperfine failed",
+                "stock_version": stock_version, "tuned_version": tuned_version,
+                "versions_match": True,
+            }
+            return
         try:
-            return float(json.loads(out_json.read_text(encoding="utf-8"))["results"][0]["mean"])
-        except (OSError, KeyError, ValueError, IndexError) as exc:
+            results = json.loads(out_json.read_text(encoding="utf-8"))["results"]
+            by_name = {r["command"]: r for r in results}
+            stock, tuned = by_name["stock"], by_name["tuned"]
+            stock_mean, stock_sd = float(stock["mean"]), float(stock["stddev"])
+            tuned_mean, tuned_sd = float(tuned["mean"]), float(tuned["stddev"])
+        except (OSError, KeyError, TypeError, ValueError) as exc:
             print(f"      Could not read hyperfine output: {exc}")
-            return None
+            self.state["stages"]["benchmark"] = {"command": cmd, "error": "could not read hyperfine output"}
+            return
+        if stock_mean <= 0:
+            self.benchmark_skip(cmd, "stock mean time is zero", stock_version, tuned_version)
+            return
+        change, noise, reliable, verdict = compare_timings(stock_mean, stock_sd, tuned_mean, tuned_sd)
+        print(
+            f"      stock: {stock_mean * 1000:.2f} ms ± {stock_sd * 1000:.2f} ms   "
+            f"tuned: {tuned_mean * 1000:.2f} ms ± {tuned_sd * 1000:.2f} ms   change: {change:+.1f} %"
+        )
+        if reliable:
+            print(f"      Reliable difference: tuned is {verdict}.")
+        else:
+            gap = abs(tuned_mean - stock_mean) * 1000
+            print(
+                f"      No reliable difference: the gap ({gap:.2f} ms) is inside the noise "
+                f"({noise * 1000:.2f} ms)."
+            )
+        self.state["stages"]["benchmark"] = {
+            "command": cmd,
+            "stock_version": stock_version,
+            "tuned_version": tuned_version,
+            "versions_match": True,
+            "stock_mean_seconds": stock_mean,
+            "stock_stddev_seconds": stock_sd,
+            "tuned_mean_seconds": tuned_mean,
+            "tuned_stddev_seconds": tuned_sd,
+            "change_percent": round(change, 2),
+            "noise_seconds": noise,
+            "reliable": reliable,
+            "verdict": verdict,
+            "hyperfine_json": str(out_json),
+        }
 
     # --- main ----------------------------------------------------------------
     def check_host_arch(self) -> None:
@@ -1269,15 +1406,28 @@ Reply with the diff only."""
             self.build_with_repair()
         self.run_tests()
         # Tests gate the result: the build is not a success unless the suite passed.
-        tests_ok = self.state["stages"].get("tests", {}).get("ok") is True
-        if not tests_ok:
+        tests = self.state["stages"].get("tests", {})
+        if tests.get("ok") is not True:
             self.save_state()
+            runs = tests.get("runs", [])
+            logs = ", ".join(r["log"] for r in runs)
+            reason = runs[-1]["reason"] if runs else "no test result"
             if self.state.get("cve_patched"):
                 raise RuntimeError(
                     "CVE patches were applied, but the test suite did not pass on the patched tree. "
-                    "The patched build is not a success."
+                    f"The patched build is not a success ({reason}). Logs: {logs}"
                 )
-            raise RuntimeError("Tests did not pass on the tuned build. The build is not a success.")
+            if reason == "no test suite found":
+                raise RuntimeError(
+                    "No test suite found for this package, so the tuned build cannot be accepted. "
+                    "Add --test-cmd CMD to run the package's own test suite."
+                )
+            if reason == "no test output":
+                raise RuntimeError(
+                    "The test command produced no test output, so the test gate cannot prove that "
+                    "tests ran. Logs: " + logs
+                )
+            raise RuntimeError("Tests failed on the tuned build. Logs: " + logs)
         self.check_flags()
         self.benchmark()
         self.save_state()

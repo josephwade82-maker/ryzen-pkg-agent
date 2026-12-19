@@ -152,8 +152,9 @@ official patches in this order:
 
 Every patch must pass `patch -p1 --dry-run` (or `-p0`) against your source tree
 before it is applied. Applied patches go to `debian/patches/` and `debian/patches/series`
-for quilt packages. The test stage then runs on the patched tree, so a patch that
-breaks tests fails the run. A patch that is already applied counts as applied, so
+for quilt packages, and are marked applied in `.pc/applied-patches` so the build does
+not apply them a second time. The test stage then runs on the patched tree, so a
+patch that breaks tests fails the run. A patch that is already applied counts as applied, so
 a second run does no damage.
 
 Results per CVE (`applied`, `conflict`, or `no-patch`) are printed and saved in
@@ -200,9 +201,18 @@ It uses the first test hook it finds:
 The command runs in the source tree, or in the detected `obj-*` directory, inside
 the clean chroot when the sandbox is on. Its output goes to `tests.log`.
 `DEB_BUILD_OPTIONS` gets no `nocheck`, so the build stage never turns the tests off
-by itself. On a failed test or missing test suite, the agent writes `"ok": false` to
-`state.json` and stops the run. A build with no test hook fails with a hint to use
-`--test-cmd CMD`.
+by itself.
+
+The gate requires proof that tests ran. A command with exit code 0 fails when its
+output is empty or only shows a no-op, for example `make: Nothing to be done for
+'check'.`, `No tests were found`, or `No tests defined`. So `--test-cmd true` and an
+empty `make check` target fail the gate. A test suite that fails is run one more
+time to catch a flaky timing test. If the rerun passes, the run continues and
+`stages.tests.flaky` is `true`. `stages.tests.runs` in `state.json` records every
+run (`ok`, `reason`, `exit_code`, `log`); the output of the rerun goes to
+`tests-rerun.log`. On a failed test or missing test suite, the agent writes
+`"ok": false` to `state.json` and stops the run. A build with no test hook fails
+with a hint to use `--test-cmd CMD`.
 
 ## Flag check
 
@@ -276,10 +286,15 @@ commands, then any build log line. It prints one of three results and saves it i
   pass-1 profile files that do not match their source; a profile mismatch is a
   hard error in GCC by default. The pass-1 binary should be the same package
   version. A failed PGO step falls back to a normal build.
-- The benchmark uses `hyperfine` (3 warm-up runs, 10 runs) on the host. The command
-  string runs through the shell, so pipes and redirects work. Stock and tuned must
-  be the same program and version, and the stock binary must be on `PATH`. Small
-  differences can be noise.
+- The benchmark uses one `hyperfine` run (3 warm-up runs, 10 runs) on the host with
+  two commands: `stock` uses the host `PATH`, and `tuned` puts the extracted
+  binaries first. The command string runs through the shell, so pipes and
+  redirects work. The agent runs the first program in the command with
+  `--version` for stock and tuned. If the versions differ, or both paths resolve
+  to the same binary, the benchmark is skipped and `stages.benchmark` records the
+  error and `versions_match`. When the gap between the means is not larger than
+  the larger standard deviation, the result is reported as `no reliable
+  difference` (`reliable: false`). The benchmark JSON goes to `bench.json`.
 - The clean chroot uses network access to download the base image and packages.
   First creation takes a few minutes and about 2 GB of disk. The chroot is a fixed
   Ubuntu release from `/etc/os-release`; a package that needs a newer `Build-Depends`

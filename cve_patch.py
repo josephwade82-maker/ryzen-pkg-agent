@@ -262,6 +262,20 @@ def register_quilt_patch(pkg_dir: Path, patch_path: Path, name: str) -> None:
     register_quilt_patch_text(pkg_dir, name, patch_path.read_text(encoding="utf-8", errors="replace"))
 
 
+def mark_quilt_applied(pkg_dir: Path, name: str) -> None:
+    """Record a manually applied patch in quilt state.
+
+    Without this, dpkg-source --before-build sees no .pc state, applies the
+    series patch again on the next build, and can undo an LLM repair.
+    """
+    applied = pkg_dir / ".pc" / "applied-patches"
+    applied.parent.mkdir(exist_ok=True)
+    lines = applied.read_text(encoding="utf-8").splitlines() if applied.exists() else []
+    if name not in lines:
+        lines.append(name)
+        applied.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def apply_text(pkg_dir: Path, text: str, name: str, register: bool) -> tuple[bool, str]:
     """Dry-run a patch, apply it when clean, and register it when asked."""
     for level in ("-p1", "-p0"):
@@ -284,6 +298,7 @@ def apply_text(pkg_dir: Path, text: str, name: str, register: bool) -> tuple[boo
     if register:
         patch_name = unique_patch_name(pkg_dir, name)
         register_quilt_patch_text(pkg_dir, patch_name, text)
+        mark_quilt_applied(pkg_dir, patch_name)
         return True, f"applied ({level}) and registered as debian/patches/{patch_name}"
     return True, f"applied ({level})"
 
