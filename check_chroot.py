@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Run every chroot-backed self-check in order.
 
-Runs the test gate, CVE patch sandbox, and Build-Depends baseline cleanup
-checks. Each check must exit with code 0. The checks run one at a time and
-share one work directory, so they use the same clean chroot.
+Runs the test gate, CVE patch sandbox, Build-Depends baseline cleanup, and
+Launchpad fallback download checks. Each check must exit with code 0. The
+checks run one at a time and share one work directory, so they use the same
+clean chroot. The Launchpad check needs network access.
 
 Usage: python3 check_chroot.py [--work-dir DIR] [--sysroot DIR] [--arch native]
 """
@@ -20,6 +21,7 @@ CHECKS = (
     ("test gate", "check_test_gate.py", True),
     ("CVE patch sandbox", "check_cve_sandbox.py", True),
     ("Build-Depends cleanup", "check_build_deps_cleanup.py", False),
+    ("Launchpad fallback", "check_launchpad_fallback.py", False),
 )
 
 

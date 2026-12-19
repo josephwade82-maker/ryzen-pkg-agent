@@ -23,7 +23,8 @@ use **Ubuntu 26.04 LTS** instead. The scripts also work there (GCC 15.2, LLVM 21
 | `check_test_gate.py` | Self-check: a tuned build with broken behavior must fail the test gate. |
 | `check_cve_sandbox.py` | Self-check: a CVE patch cannot follow a source-tree symlink to `/tmp` inside the chroot. |
 | `check_build_deps_cleanup.py` | Self-check: failed and killed Build-Depends installs are cleaned from the saved baseline by a fresh agent. |
-| `check_chroot.py` | Self-check runner: runs the test gate, CVE sandbox, and Build-Depends cleanup checks in order. |
+| `check_launchpad_fallback.py` | Self-check: cleanup restores an old package version with a real Launchpad download when APT no longer offers it. |
+| `check_chroot.py` | Self-check runner: runs the test gate, CVE sandbox, Build-Depends cleanup, and Launchpad fallback checks in order. |
 
 Python 3.10+ is enough. The code uses the standard library only, so there is no `pip install` step.
 
@@ -256,7 +257,20 @@ and remove the test packages. Run it on a host with a prepared chroot:
 python3 check_build_deps_cleanup.py --sysroot /path/to/chroot
 ```
 
-`check_chroot.py` runs all three chroot-backed self-checks in order against one
+`check_launchpad_fallback.py` is a chroot-backed self-check for the real
+Launchpad download fallback. It finds a package in the chroot whose installed
+version is no longer in the APT repositories, upgrades it to an APT version,
+and writes a Build-Depends journal that marks the old version as changed with
+no saved backup. Cleanup must fail the APT restore, download the old `.deb` from
+Launchpad, check its package data, install it, and remove the journal and backup
+folder. The check changes the chroot while it runs and needs network access to
+Launchpad. Run it on a host with a prepared chroot:
+
+```bash
+python3 check_launchpad_fallback.py --sysroot /path/to/chroot
+```
+
+`check_chroot.py` runs all four chroot-backed self-checks in order against one
 chroot. It reports `FAIL` and exits with code 1 if any check fails:
 
 ```bash
