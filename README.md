@@ -93,9 +93,9 @@ silently using a host library, and the `.deb` cannot link to host-only files.
    inside the chroot with a minimal environment. Nothing from the host `PATH`,
    `CFLAGS`, `LD_LIBRARY_PATH` or `DPKG_ADMINDIR` reaches the build. For these
    steps the chroot root filesystem is mounted read-only. Only the bind mount
-   (source and work files), the ccache directory and a fresh `/tmp` are writable.
-   An LLM repair patch runs with only the source tree in `/build` writable, so it
-   cannot change files outside the source tree.
+   (source and work files), the ccache directory, a fresh `/tmp` and `/dev/shm`
+   are writable. An LLM repair patch runs with only the source tree in `/build`
+   writable, so it cannot change files outside the source tree.
 
 The chroot uses Linux user namespaces and does not need root. On a normal Ubuntu
 host this works out of the box. If user namespaces are blocked (for example in a
@@ -122,10 +122,12 @@ benchmark runs on the host, because the stock binary comes from the host.
   shows it, and asks `Apply this patch? [y/N]` before it applies anything. Only
   `y` or `yes` applies the patch; anything else, or no input (non-interactive
   stdin), rejects it and stops the run. With `--unattended` the agent applies the
-  patch without asking. An applied patch goes in with `patch -p1`, the build runs
-  again, and the patch is saved as `ai_fix_<n>.patch`. In chroot mode the patch
-  is applied inside the sandbox with a read-only root and only the source tree
-  writable, so a patch cannot touch files outside the source tree.
+  patch without asking. The agent runs `patch -p1 --forward --dry-run` first,
+  then applies the patch with `patch -p1 --forward --batch`, the build runs
+  again, and the patch is saved as `ai_fix_<n>.patch`. A patch that fails the
+  dry run leaves the source tree untouched. In chroot mode the patch is applied
+  inside the sandbox with a read-only root and only the source tree writable, so
+  a patch cannot touch files outside the source tree.
 - `-frecord-gcc-switches` is added to the C/C++ flags. GCC and Clang then store their
   flags in the `.GCC.command.line` section of each binary.
 
@@ -230,9 +232,12 @@ commands, then any build log line. It prints one of three results and saves it i
   `-D_FORTIFY_SOURCE=0` and similar. The LLM cannot re-enable them.
 - The agent checks LLM diffs before it applies them. It rejects absolute paths,
   `..`, `debian/changelog`, `.git`, symlinks, and rename or copy headers in
-  `diff --git` form. In chroot mode the patch runs inside the read-only chroot
-  with only the source tree writable (see "Clean chroot"). With `--sandbox host`
-  the patch runs on the host source tree with the same checks.
+  `diff --git` form. Path checks use normalized paths, so `a/./debian/changelog`
+  is still rejected. Hunk content is not read as a header, and a hunk with wrong
+  line counts is rejected. The patch must then pass a `--dry-run` in the same
+  sandbox. In chroot mode the patch runs inside the read-only chroot with only
+  the source tree writable (see "Clean chroot"). With `--sandbox host` the patch
+  runs on the host source tree with the same checks.
 - `DEB_*_APPEND` reaches packages that use `dpkg-buildflags` through `dh`. A package
   with hand-written `debian/rules` that never calls `dpkg-buildflags` will not get
   the extra flags. The flag check reports this as `NOT TUNED` when compile commands

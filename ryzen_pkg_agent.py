@@ -43,7 +43,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import cve_patch
 
@@ -317,7 +317,7 @@ class CleanChroot:
         """Run cmd in the chroot. cwd and bind are host paths; bind dir is /build inside.
 
         With readonly=True the root filesystem is remounted read-only. Only /build
-        (the bind mount), the ccache bind and a fresh tmpfs on /tmp are writable.
+        (the bind mount), the ccache bind, a fresh tmpfs on /tmp and /dev/shm are writable.
         """
         if readonly:
             self._ensure_mount_points()
@@ -773,20 +773,49 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
         """Check one path from a diff header. Return an error text, or None."""
         if path == "/dev/null":
             return None
-        rel = path[2:] if path.startswith(("a/", "b/")) else path
-        parts = Path(rel).parts
-        if rel.startswith("/") or ".." in parts or rel in ("", "."):
+        if path.startswith(("a/", "b/")):
+            path = path[2:]
+        if path.startswith("/"):
             return f"unsafe path in diff: {path}"
+        # PurePosixPath folds "//" and "." parts, so "a/./debian/changelog"
+        # maps to "debian/changelog" and cannot bypass the protected check.
+        parts = PurePosixPath(path).parts
+        if not parts or ".." in parts:
+            return f"unsafe path in diff: {path}"
+        rel = str(PurePosixPath(path))
         if rel == "debian/changelog" or ".git" in parts:
             return f"diff touches a protected file: {path}"
         return None
 
     def valid_diff(self, diff: str) -> str | None:
         """Return an error text when the diff is not safe to apply."""
-        if "+++ " not in diff:
-            return "no unified diff headers found"
+        header = False
+        old_left = new_left = 0
         for line in diff.splitlines():
-            if line.startswith(("--- ", "+++ ")):
+            if old_left or new_left:
+                # Inside a hunk, lines are content, not headers.
+                if line.startswith("\\"):
+                    continue
+                if line.startswith(" "):
+                    old_left -= 1
+                    new_left -= 1
+                elif line.startswith("-"):
+                    old_left -= 1
+                elif line.startswith("+"):
+                    new_left -= 1
+                else:
+                    return f"bad hunk line: {line[:80]}"
+                if old_left < 0 or new_left < 0:
+                    return f"bad hunk line counts: {line[:80]}"
+                continue
+            if line.startswith("@@"):
+                match = re.match(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", line)
+                if not match:
+                    return f"bad hunk header: {line[:80]}"
+                old_left = int(match.group(1)) if match.group(1) is not None else 1
+                new_left = int(match.group(2)) if match.group(2) is not None else 1
+            elif line.startswith(("--- ", "+++ ")):
+                header = True
                 path = line[4:].split("\t")[0].strip()
                 problem = self._diff_path_problem(path)
                 if problem:
@@ -803,6 +832,10 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
                 return f"unsupported diff header: {line[:80]}"
             elif line.startswith(("new file mode 120000", "new mode 120000")):
                 return "diff creates a symlink"
+        if old_left or new_left:
+            return "truncated hunk"
+        if not header:
+            return "no unified diff headers found"
         return None
 
     def repair(self, attempt: int, build_output: str) -> bool:
@@ -855,15 +888,22 @@ Reply with the diff only."""
             print(f"      --unattended: applying LLM repair patch for attempt {attempt}.")
         patch_file = self.pkg_work / f"ai_fix_{attempt}.patch"
         patch_file.write_text(diff + "\n", encoding="utf-8")
-        if self.chroot:
-            # Apply inside the sandbox. The root filesystem is read-only and only
-            # the source tree (bound at /build) is writable.
-            rc, out, err = self.chroot.run(
-                ["patch", "-p1", "--forward"], env=self.clean_env(), cwd=self.pkg_dir,
-                bind=self.pkg_dir, readonly=True, stdin_text=diff + "\n",
-            )
-        else:
-            rc, out, err = run(["patch", "-p1", "--forward"], cwd=self.pkg_dir, stdin_file=patch_file)
+        patch_cmd = ["patch", "-p1", "--forward", "--batch"]
+
+        def apply_patch(extra: list[str]):
+            if self.chroot:
+                # Apply inside the sandbox. The root filesystem is read-only and
+                # only the source tree (bound at /build) is writable.
+                return self.chroot.run(
+                    patch_cmd + extra, env=self.clean_env(), cwd=self.pkg_dir,
+                    bind=self.pkg_dir, readonly=True, stdin_text=diff + "\n",
+                )
+            return run(patch_cmd + extra, cwd=self.pkg_dir, stdin_text=diff + "\n")
+
+        # Dry-run first so a failed patch leaves the source tree untouched.
+        rc, out, err = apply_patch(["--dry-run"])
+        if rc == 0:
+            rc, out, err = apply_patch([])
         if rc != 0:
             print(f"      Patch did not apply: {tail(err or out, 500)}")
             print(f"      Check the patch by hand: {patch_file}")
