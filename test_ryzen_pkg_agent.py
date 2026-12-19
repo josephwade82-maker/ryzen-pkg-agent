@@ -15,9 +15,9 @@ import check_chroot
 import check_launchpad_fallback as lp
 import cve_patch
 from ryzen_pkg_agent import (
-    ChrootLock, CleanChroot, DebianOptimizerAgent, compare_timings, debootstrap_package_file,
-    launchpad_deb_url_allowed, parse_apt_changes, parse_args, parse_dep_specs,
-    parse_hyperfine_timings, sanitize_flags, temporary_apt_source_list,
+    ChrootLock, CleanChroot, DebianOptimizerAgent, compare_samples, debootstrap_package_file,
+    launchpad_deb_url_allowed, median_confidence_range, parse_apt_changes, parse_args,
+    parse_dep_specs, parse_hyperfine_samples, sanitize_flags, temporary_apt_source_list,
 )
 
 
@@ -186,17 +186,26 @@ class FetchSourceTest(unittest.TestCase):
         self.assertIn("--source-dir", message)
 
 
-class HyperfineJsonTest(unittest.TestCase):
-    def test_reads_schema_1_commands(self):
-        data = {"results": [
-            {"command": "stock", "mean": 0.0030, "stddev": 0.0002},
-            {"command": "tuned", "mean": 0.0025, "stddev": 0.0001},
-        ]}
-        self.assertEqual(parse_hyperfine_timings(data), {
-            "stock": (0.0030, 0.0002), "tuned": (0.0025, 0.0001),
-        })
+STOCK_TIMES = [0.0030] * 10
+TUNED_TIMES = [0.0025] * 10
 
-    def test_reads_schema_2_names_and_summary(self):
+
+class HyperfineJsonTest(unittest.TestCase):
+    def test_schema_1_times_support_a_reliable_verdict(self):
+        data = {"results": [
+            {"command": "stock", "times": STOCK_TIMES,
+             "mean": 0.0030, "stddev": 0.0002},
+            {"command": "tuned", "times": TUNED_TIMES,
+             "mean": 0.0025, "stddev": 0.0001},
+        ]}
+        samples = parse_hyperfine_samples(data)
+        self.assertEqual(samples, {"stock": STOCK_TIMES, "tuned": TUNED_TIMES})
+        result = compare_samples(samples["stock"], samples["tuned"])
+        self.assertTrue(result["reliable"])
+        self.assertFalse(result["noisy"])
+        self.assertEqual(result["verdict"], "faster")
+
+    def test_schema_2_names_and_measurements_support_a_reliable_verdict(self):
         # Shape of hyperfine 2.0.0 --export-json output.
         data = {
             "schema_version": 2,
@@ -206,40 +215,47 @@ class HyperfineJsonTest(unittest.TestCase):
                     "command": "./stock --version",
                     "name": "stock",
                     "measurements": [
-                        {"time_wall_clock": {"value": 0.0031, "unit": "second"}},
-                        {"time_wall_clock": {"value": 0.0029, "unit": "second"}},
+                        {"time_wall_clock": {"value": value, "unit": "second"}}
+                        for value in STOCK_TIMES
                     ],
                     "summary": {"time_wall_clock": {
-                        "unit": "second", "count": 2,
-                        "mean": 0.0030, "stddev": 0.00014,
+                        "unit": "second", "count": 10,
+                        "mean": 0.0030, "stddev": 0.0002,
                     }},
                 },
                 {
                     "command": "PATH=/tmp/tuned:$PATH ./stock --version",
                     "name": "tuned",
                     "measurements": [
-                        {"time_wall_clock": {"value": 0.0025, "unit": "second"}},
+                        {"time_wall_clock": {"value": value, "unit": "second"}}
+                        for value in TUNED_TIMES
                     ],
                     "summary": {"time_wall_clock": {
-                        "unit": "second", "count": 1,
+                        "unit": "second", "count": 10,
                         "mean": 0.0025, "stddev": 0.0001,
                     }},
                 },
             ],
         }
-        self.assertEqual(parse_hyperfine_timings(data), {
-            "stock": (0.0030, 0.00014), "tuned": (0.0025, 0.0001),
-        })
+        samples = parse_hyperfine_samples(data)
+        self.assertEqual(samples, {"stock": STOCK_TIMES, "tuned": TUNED_TIMES})
+        result = compare_samples(samples["stock"], samples["tuned"])
+        self.assertTrue(result["reliable"])
+        self.assertFalse(result["noisy"])
+        self.assertEqual(result["verdict"], "faster")
 
     def test_schema_2_without_name_uses_command(self):
         data = {
             "schema_version": 2,
             "results": [{
                 "command": "stock",
+                "measurements": [
+                    {"time_wall_clock": {"value": 0.002, "unit": "second"}},
+                ],
                 "summary": {"time_wall_clock": {"mean": 0.002, "stddev": None}},
             }],
         }
-        self.assertEqual(parse_hyperfine_timings(data), {"stock": (0.002, 0.0)})
+        self.assertEqual(parse_hyperfine_samples(data), {"stock": [0.002]})
 
 
 class CheckChrootPackagesTest(unittest.TestCase):
@@ -284,25 +300,48 @@ class CheckChrootPackagesTest(unittest.TestCase):
         self.assertIn("added: leftover:amd64", output.getvalue())
 
 
-class CompareTimingsTest(unittest.TestCase):
+class CompareSamplesTest(unittest.TestCase):
     def test_faster_and_reliable(self):
-        change, noise, reliable, verdict = compare_timings(1.0, 0.05, 0.8, 0.04)
-        self.assertAlmostEqual(change, -20.0)
-        self.assertAlmostEqual(noise, 0.05)
-        self.assertTrue(reliable)
-        self.assertEqual(verdict, "faster")
+        result = compare_samples([1.00, 1.01, 0.99, 1.00, 1.02, 0.98],
+                                 [0.80, 0.81, 0.79, 0.80, 0.82, 0.78])
+        self.assertAlmostEqual(result["change_percent"], -20.0)
+        self.assertTrue(result["reliable"])
+        self.assertFalse(result["noisy"])
+        self.assertEqual(result["verdict"], "faster")
 
     def test_slower_and_reliable(self):
-        change, _, reliable, verdict = compare_timings(1.0, 0.05, 1.2, 0.05)
-        self.assertAlmostEqual(change, 20.0)
-        self.assertTrue(reliable)
-        self.assertEqual(verdict, "slower")
+        result = compare_samples([1.00, 1.01, 0.99, 1.00, 1.02, 0.98],
+                                 [1.20, 1.21, 1.19, 1.20, 1.22, 1.18])
+        self.assertAlmostEqual(result["change_percent"], 20.0)
+        self.assertTrue(result["reliable"])
+        self.assertEqual(result["verdict"], "slower")
 
-    def test_small_gap_is_not_reliable(self):
-        _, noise, reliable, verdict = compare_timings(1.0, 0.10, 1.05, 0.05)
-        self.assertAlmostEqual(noise, 0.10)
-        self.assertFalse(reliable)
-        self.assertEqual(verdict, "no reliable difference")
+    def test_small_gap_is_marked_noisy(self):
+        result = compare_samples([1.00, 1.10, 0.95, 1.05, 1.02, 0.98],
+                                 [1.05, 1.12, 0.98, 1.04, 1.06, 1.01])
+        self.assertFalse(result["reliable"])
+        self.assertTrue(result["noisy"])
+        self.assertEqual(result["verdict"], "no reliable difference")
+
+    def test_outlier_does_not_hide_a_clear_median_gap(self):
+        noisy_stock = [1.00] * 9 + [10.0]
+        tuned = [0.80] * 10
+        result = compare_samples(noisy_stock, tuned)
+        self.assertEqual(result["stock_median"], 1.0)
+        self.assertTrue(result["reliable"])
+        self.assertEqual(result["verdict"], "faster")
+
+    def test_too_few_samples_is_marked_noisy(self):
+        result = compare_samples([1.00, 0.99, 1.01], [0.80, 0.79, 0.81])
+        self.assertFalse(result["enough_samples"])
+        self.assertFalse(result["reliable"])
+        self.assertTrue(result["noisy"])
+        self.assertEqual(result["verdict"], "no reliable difference")
+
+    def test_confidence_range_uses_inner_order_statistics(self):
+        median, low, high = median_confidence_range(list(range(1, 11)))
+        self.assertEqual(median, 5.5)
+        self.assertEqual((low, high), (2, 9))
 
 
 class SanitizeFlagsTest(unittest.TestCase):

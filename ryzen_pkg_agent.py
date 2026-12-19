@@ -39,11 +39,13 @@ import contextlib
 import fcntl
 import gzip
 import json
+import math
 import os
 import platform
 import re
 import shlex
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -229,28 +231,68 @@ def run(cmd, cwd=None, env=None, stdin_file=None, stdin_text=None):
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def parse_hyperfine_timings(data: dict) -> dict[str, tuple[float, float]]:
-    """Read mean and stddev in seconds from hyperfine JSON (schema 1 or 2)."""
-    timings = {}
+MIN_BENCHMARK_SAMPLES = 6
+BENCHMARK_CONFIDENCE = 0.95
+
+
+def parse_hyperfine_samples(data: dict) -> dict[str, list[float]]:
+    """Read per-run times in seconds from hyperfine JSON (schema 1 or 2)."""
+    samples = {}
     for result in data["results"]:
         name = result.get("name") or result["command"]
-        summary = result.get("summary")
-        stats = summary["time_wall_clock"] if isinstance(summary, dict) else result
-        timings[name] = (float(stats["mean"]), float(stats["stddev"] or 0.0))
-    return timings
+        if "times" in result:
+            values = result["times"]
+        else:
+            values = [item["time_wall_clock"]["value"] for item in result["measurements"]]
+        samples[name] = [float(value) for value in values]
+    return samples
 
 
-def compare_timings(stock_mean: float, stock_stddev: float, tuned_mean: float,
-                     tuned_stddev: float) -> tuple[float, float, bool, str]:
-    """Return (change_percent, noise_seconds, reliable, verdict)."""
-    change = (tuned_mean - stock_mean) / stock_mean * 100.0
-    noise = max(stock_stddev, tuned_stddev)
-    reliable = abs(tuned_mean - stock_mean) > noise
-    if not reliable:
-        verdict = "no reliable difference"
+def median_confidence_range(samples: list[float]) -> tuple[float, float, float]:
+    """Return median and distribution-free 95% range from order statistics."""
+    values = sorted(float(value) for value in samples)
+    if not values:
+        raise ValueError("no benchmark measurements")
+    n = len(values)
+    k = 1
+    for candidate in range(1, n // 2 + 1):
+        tail = sum(math.comb(n, i) for i in range(candidate)) / (2 ** n)
+        if 1.0 - 2.0 * tail >= BENCHMARK_CONFIDENCE:
+            k = candidate
+        else:
+            break
+    return statistics.median(values), values[k - 1], values[n - k]
+
+
+def compare_samples(stock: list[float], tuned: list[float]) -> dict:
+    """Compare medians using 95% ranges from the recorded measurements."""
+    stock_median, stock_low, stock_high = median_confidence_range(stock)
+    tuned_median, tuned_low, tuned_high = median_confidence_range(tuned)
+    change = (tuned_median - stock_median) / stock_median * 100.0
+    stock_half = max(stock_median - stock_low, stock_high - stock_median)
+    tuned_half = max(tuned_median - tuned_low, tuned_high - tuned_median)
+    noise = stock_half + tuned_half
+    gap = abs(tuned_median - stock_median)
+    enough = len(stock) >= MIN_BENCHMARK_SAMPLES and len(tuned) >= MIN_BENCHMARK_SAMPLES
+    reliable = enough and stock_median > 0 and gap > noise
+    if reliable:
+        verdict = "faster" if tuned_median < stock_median else "slower"
     else:
-        verdict = "faster" if tuned_mean < stock_mean else "slower"
-    return change, noise, reliable, verdict
+        verdict = "no reliable difference"
+    return {
+        "stock_median": stock_median,
+        "stock_low": stock_low,
+        "stock_high": stock_high,
+        "tuned_median": tuned_median,
+        "tuned_low": tuned_low,
+        "tuned_high": tuned_high,
+        "change_percent": change,
+        "noise_seconds": noise,
+        "reliable": reliable,
+        "noisy": not reliable,
+        "enough_samples": enough,
+        "verdict": verdict,
+    }
 
 
 def strip_fences(text: str) -> str:
@@ -1908,28 +1950,40 @@ Reply with the diff only."""
             }
             return
         try:
-            timings = parse_hyperfine_timings(json.loads(out_json.read_text(encoding="utf-8")))
-            stock_mean, stock_sd = timings["stock"]
-            tuned_mean, tuned_sd = timings["tuned"]
-        except (OSError, KeyError, TypeError, ValueError) as exc:
+            samples = parse_hyperfine_samples(json.loads(out_json.read_text(encoding="utf-8")))
+            stock_samples, tuned_samples = samples["stock"], samples["tuned"]
+            if statistics.median(stock_samples) <= 0:
+                self.benchmark_skip(cmd, "stock median time is zero", stock_version, tuned_version)
+                return
+            result = compare_samples(stock_samples, tuned_samples)
+        except (OSError, KeyError, TypeError, ValueError, statistics.StatisticsError) as exc:
             print(f"      Could not read hyperfine output: {exc}")
             self.state["stages"]["benchmark"] = {"command": cmd, "error": "could not read hyperfine output"}
             return
-        if stock_mean <= 0:
-            self.benchmark_skip(cmd, "stock mean time is zero", stock_version, tuned_version)
-            return
-        change, noise, reliable, verdict = compare_timings(stock_mean, stock_sd, tuned_mean, tuned_sd)
+        stock_mean = statistics.fmean(stock_samples)
+        stock_sd = statistics.stdev(stock_samples) if len(stock_samples) > 1 else 0.0
+        tuned_mean = statistics.fmean(tuned_samples)
+        tuned_sd = statistics.stdev(tuned_samples) if len(tuned_samples) > 1 else 0.0
         print(
-            f"      stock: {stock_mean * 1000:.2f} ms ± {stock_sd * 1000:.2f} ms   "
-            f"tuned: {tuned_mean * 1000:.2f} ms ± {tuned_sd * 1000:.2f} ms   change: {change:+.1f} %"
+            f"      stock: median {result['stock_median'] * 1000:.2f} ms, "
+            f"{BENCHMARK_CONFIDENCE * 100:.0f}% range "
+            f"[{result['stock_low'] * 1000:.2f}, {result['stock_high'] * 1000:.2f}] ms"
         )
-        if reliable:
-            print(f"      Reliable difference: tuned is {verdict}.")
+        print(
+            f"      tuned: median {result['tuned_median'] * 1000:.2f} ms, "
+            f"{BENCHMARK_CONFIDENCE * 100:.0f}% range "
+            f"[{result['tuned_low'] * 1000:.2f}, {result['tuned_high'] * 1000:.2f}] ms   "
+            f"change: {result['change_percent']:+.1f} %"
+        )
+        if result["reliable"]:
+            print(f"      Reliable difference: tuned is {result['verdict']}.")
+        elif not result["enough_samples"]:
+            print(f"      Noisy result: need at least {MIN_BENCHMARK_SAMPLES} measurements per command.")
         else:
-            gap = abs(tuned_mean - stock_mean) * 1000
+            gap = abs(result["tuned_median"] - result["stock_median"]) * 1000
             print(
-                f"      No reliable difference: the gap ({gap:.2f} ms) is inside the noise "
-                f"({noise * 1000:.2f} ms)."
+                f"      Noisy result: the median gap ({gap:.2f} ms) is inside the noise "
+                f"({result['noise_seconds'] * 1000:.2f} ms)."
             )
         self.state["stages"]["benchmark"] = {
             "command": cmd,
@@ -1940,10 +1994,18 @@ Reply with the diff only."""
             "stock_stddev_seconds": stock_sd,
             "tuned_mean_seconds": tuned_mean,
             "tuned_stddev_seconds": tuned_sd,
-            "change_percent": round(change, 2),
-            "noise_seconds": noise,
-            "reliable": reliable,
-            "verdict": verdict,
+            "stock_median_seconds": result["stock_median"],
+            "stock_confidence_low_seconds": result["stock_low"],
+            "stock_confidence_high_seconds": result["stock_high"],
+            "tuned_median_seconds": result["tuned_median"],
+            "tuned_confidence_low_seconds": result["tuned_low"],
+            "tuned_confidence_high_seconds": result["tuned_high"],
+            "confidence_percent": round(BENCHMARK_CONFIDENCE * 100),
+            "change_percent": round(result["change_percent"], 2),
+            "noise_seconds": result["noise_seconds"],
+            "reliable": result["reliable"],
+            "noisy": result["noisy"],
+            "verdict": result["verdict"],
             "hyperfine_json": str(out_json),
         }
 

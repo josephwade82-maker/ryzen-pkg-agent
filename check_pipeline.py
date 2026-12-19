@@ -115,12 +115,17 @@ for name, command in commands.items():
 out = args[args.index("--export-json") + 1]
 
 def result(name, mean):
+    offsets = (-4, -3, -2, -1, 0, 0, 1, 2, 3, 4)
+    values = [mean + offset * 0.00001 for offset in offsets]
     return {
         "command": commands[name],
         "name": name,
-        "measurements": [{"time_wall_clock": {"value": mean, "unit": "second"}, "exit_code": 0}],
-        "summary": {"time_wall_clock": {"unit": "second", "count": 1,
-                                          "mean": mean, "stddev": 0.0002}},
+        "measurements": [
+            {"time_wall_clock": {"value": value, "unit": "second"}, "exit_code": 0}
+            for value in values
+        ],
+        "summary": {"time_wall_clock": {"unit": "second", "count": len(values),
+                                          "mean": mean, "stddev": 0.00002}},
     }
 
 data = {

@@ -474,9 +474,12 @@ commands, then any build log line. It prints one of three results and saves it i
   redirects work. The agent runs the first program in the command with
   `--version` for stock and tuned. If the versions differ, or both paths resolve
   to the same binary, the benchmark is skipped and `stages.benchmark` records the
-  error and `versions_match`. When the gap between the means is not larger than
-  the larger standard deviation, the result is reported as `no reliable
-  difference` (`reliable: false`). The benchmark JSON goes to `bench.json`.
+  error and `versions_match`. The verdict compares the medians from the recorded
+  run times. A 95% range comes from the order statistics of each set of runs.
+  The result is reliable only when both commands have at least 6 runs and the
+  median gap is larger than the sum of the two range half-widths. Otherwise the
+  result is marked noisy (`noisy: true`, `reliable: false`, verdict `no reliable
+  difference`). The benchmark JSON goes to `bench.json`.
 - The clean chroot uses network access to download the base image and packages.
   First creation takes a few minutes and about 2 GB of disk. The chroot is a fixed
   Ubuntu release from `/etc/os-release`; a package that needs a newer `Build-Depends`
