@@ -62,7 +62,7 @@ build:
 binary: build
 \tinstall -D -m0755 realcheck debian/realcheck/usr/bin/realcheck
 \tmkdir -p debian/realcheck/DEBIAN
-\tprintf 'Package: realcheck\\nVersion: 1.0\\nArchitecture: %s\\nMaintainer: Test <test@example.com>\\nDescription: real packaging tool check\\n' "$(ARCH)" > debian/realcheck/DEBIAN/control
+\tprintf 'Package: realcheck\\nVersion: 1.0\\nArchitecture: %s\\nSection: devel\\nPriority: optional\\nMaintainer: Test <test@example.com>\\nDescription: real packaging tool check\\n' "$(ARCH)" > debian/realcheck/DEBIAN/control
 \tdpkg-deb --root-owner-group --build debian/realcheck ../realcheck_1.0_$(ARCH).deb
 \techo "realcheck_1.0_$(ARCH).deb devel optional" > debian/files
 
