@@ -26,6 +26,7 @@ use **Ubuntu 26.04 LTS** instead. The scripts also work there (GCC 15.2, LLVM 21
 | `check_build_deps_cleanup.py` | Self-check: failed and killed Build-Depends installs are cleaned from the saved baseline by a fresh agent. |
 | `check_launchpad_fallback.py` | Self-check: cleanup restores an old package version with a real Launchpad download when APT no longer offers it. |
 | `check_chroot.py` | Self-check runner: runs the test gate, full pipeline, CVE sandbox, Build-Depends cleanup, and Launchpad fallback checks in order. |
+| `check_benchmark_real.py` | Benchmark check: runs the agent benchmark with a real `hyperfine` binary and a tiny compiled C program. |
 | `check_releases.py` | Release check runner: builds or reuses a chroot for each supported Ubuntu release and runs `check_chroot.py` on each one. |
 
 Python 3.10+ is enough. The code uses the standard library only, so there is no `pip install` step.
@@ -62,7 +63,11 @@ Python unit tests and the offline pipeline check (`check_pipeline.py`) on
 `ubuntu-latest`. The pipeline step builds a fresh clean chroot with network
 access, so it takes a few minutes. It uses a fake LLM server and needs no LLM
 key. The workflow runs the pipeline check as root (`sudo`) so chroot setup does
-not depend on user namespaces.
+not depend on user namespaces. A separate job builds the `Dockerfile` and runs
+the image entry point with `--help`, so image build breaks show up in CI. The
+`hyperfine` job runs `check_benchmark_real.py` with real hyperfine `1.20.0` and
+`2.0.0` binaries and a tiny compiled C program. If a binary download fails, the
+job prints a warning and skips that version without failing the workflow.
 
 ## Options
 
@@ -82,6 +87,7 @@ not depend on user namespaces.
 | `--test-cmd CMD` | auto-detect | Command that runs the package's test suite. |
 | `--pgo-workload CMD` | none | Run a two-pass PGO build. `CMD` runs on the pass-1 binaries and writes the profile data. |
 | `--benchmark-cmd CMD` | none | Command to compare stock vs tuned with `hyperfine`. |
+| `--benchmark-runs N` | `10` | Measurement runs per command for `hyperfine`. At least `6` runs are needed for a reliable verdict. |
 | `--sandbox` | `chroot` | `chroot` builds in a clean chroot; `host` builds on the host (not clean). `RYZEN_SANDBOX` sets the default. |
 | `--sysroot DIR` | `WORK_DIR/sysroot/<release>-<arch>` | Clean chroot directory. Reused when it exists. |
 | `--mirror URL` | `http://archive.ubuntu.com/ubuntu` | Ubuntu mirror for the clean chroot and the temporary source list. |
@@ -347,12 +353,27 @@ python3 check_chroot.py --sysroot /path/to/chroot --arch native --report report.
 `check_releases.py` runs `check_chroot.py` on each supported Ubuntu release:
 24.04 LTS (`noble`), 26.04 LTS (`resolute`) and 26.10 (`stonking`). For each
 release it reuses `WORK_DIR/sysroot/<series>-<arch>` when the chroot exists.
-If not, it builds the chroot first. Each release uses its own check work
-directory under `WORK_DIR/runs/<series>-<arch>`. Before the runs, it removes
-chroots under `WORK_DIR/sysroot` that are not for a supported release. The
-default work directory is `/tmp/ryzen-chroot-checks`. Pass `--releases` to run
-only some releases. Pass `--report FILE` to write a JSON report with pass/fail,
-time per check, dirty paths, and tool versions:
+If not, it builds the chroot first. Each run uses a new timestamped check work
+directory under `WORK_DIR/runs/<series>-<arch>/<UTC timestamp>`, and writes its
+check report there as `report.json`. Before the runs, it removes chroots and run
+folders under `WORK_DIR` that are not for a supported release. The default work
+directory is `/tmp/ryzen-chroot-checks`. Pass `--releases` to run only some
+releases. Pass `--report FILE` to write a JSON report with pass/fail, time per
+check, dirty paths, and tool versions.
+
+Cleanup and retention options:
+
+- `--clean` removes the selected releases' chroots and run folders before the
+  run. The chroots are built again from scratch.
+- `--keep-runs N` keeps at most the `N` newest run folders for each release and
+  target arch. The default is `3`. Use `0` to remove all timestamped run folders.
+- `--keep-chroots N` keeps at most the `N` newest chroots for releases that are
+  not selected. Selected releases are always kept. The default is `3`. Use `0`
+  to remove all chroots that are not selected.
+
+At the end, `check_releases.py` prints a disk-use summary with the size of the
+work directory, each chroot, and each run folder. It also adds the summary to
+the JSON report under `disk_use` (sizes are in bytes).
 
 ```bash
 python3 check_releases.py --work-dir /tmp/ryzen-chroot-checks --releases stonking --arch native --report report.json
@@ -478,18 +499,23 @@ commands, then any build log line. It prints one of three results and saves it i
   pass-1 profile files that do not match their source; a profile mismatch is a
   hard error in GCC by default. The pass-1 binary should be the same package
   version. A failed PGO step falls back to a normal build.
-- The benchmark uses one `hyperfine` run (3 warm-up runs, 10 runs) on the host with
-  two commands: `stock` uses the host `PATH`, and `tuned` puts the extracted
-  binaries first. The command string runs through the shell, so pipes and
-  redirects work. The agent runs the first program in the command with
-  `--version` for stock and tuned. If the versions differ, or both paths resolve
-  to the same binary, the benchmark is skipped and `stages.benchmark` records the
-  error and `versions_match`. The verdict compares the medians from the recorded
-  run times. A 95% range comes from the order statistics of each set of runs.
-  The result is reliable only when both commands have at least 6 runs and the
-  median gap is larger than the sum of the two range half-widths. Otherwise the
-  result is marked noisy (`noisy: true`, `reliable: false`, verdict `no reliable
-  difference`). The benchmark JSON goes to `bench.json`.
+- The benchmark uses one `hyperfine` run (3 warm-up runs and `--benchmark-runs`
+  runs, default 10) on the host with two commands: `stock` uses the host `PATH`,
+  and `tuned` puts the extracted binaries first. The command string runs through
+  the shell, so pipes and redirects work. The agent runs the first program in
+  the command with `--version` for stock and tuned. If the versions differ, or
+  both paths resolve to the same binary, the benchmark is skipped and
+  `stages.benchmark` records the error and `versions_match`. When `taskset` and
+  `os.sched_getaffinity` are available, the agent runs `hyperfine` with `taskset
+  -c <cpu>` on the first CPU that the process may use. This reduces scheduling
+  noise. `stages.benchmark` records the pinned CPU in `pinned_cpu` (or `null`
+  when pinning is not available) and the run count in `runs`. The verdict
+  compares the medians from the recorded run times. A 95% range comes from the
+  order statistics of each set of runs. The result is reliable only when both
+  commands have at least 6 runs and the median gap is larger than the sum of the
+  two range half-widths. Otherwise the result is marked noisy (`noisy: true`,
+  `reliable: false`, verdict `no reliable difference`). The benchmark JSON goes
+  to `bench.json`.
 - The clean chroot uses network access to download the base image and packages.
   First creation takes a few minutes and about 2 GB of disk. The chroot is a fixed
   Ubuntu release from `/etc/os-release`; a package that needs a newer `Build-Depends`
