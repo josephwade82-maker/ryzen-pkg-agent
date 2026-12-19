@@ -807,6 +807,27 @@ class StageCacheTest(unittest.TestCase):
         self.assertFalse((root / old_key).exists())
         self.assertEqual(sorted(path.name for path in root.iterdir()), sorted([keep_key, new_key]))
 
+    def test_cache_prunes_leftover_hidden_temp_dirs(self):
+        root = self.agent.cache_root()
+        key_dir = root / ("a" * 64)
+        keep_dir = root / ("b" * 64)
+        (keep_dir / "build").mkdir(parents=True)
+        temp_dirs = [
+            root / ".orphan.tmp-1",
+            key_dir / ".build-tmp-2",
+            key_dir / "tests" / ".abc.tmp-3",
+            key_dir / "benchmark" / ".def.tmp-4",
+        ]
+        for path in temp_dirs:
+            path.mkdir(parents=True)
+            (path / "partial").write_text("partial", encoding="utf-8")
+        removed = self.agent.prune_cache(current_key=keep_dir.name)
+        self.assertTrue(set(temp_dirs).issubset(set(removed)))
+        for path in temp_dirs:
+            self.assertFalse(path.exists())
+        self.assertTrue(key_dir.is_dir())
+        self.assertTrue((keep_dir / "build").is_dir())
+
     def test_cache_keep_must_be_positive(self):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):

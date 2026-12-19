@@ -1200,16 +1200,43 @@ class DebianOptimizerAgent:
             print(f"      warning: could not save build cache: {exc}")
             return
         for old in self.prune_cache(current_key=key):
-            print(f"      Build cache removed old key: {old.name[:12]}")
+            if old.name.startswith("."):
+                print(f"      Build cache removed temp folder: {old.name}")
+            else:
+                print(f"      Build cache removed old key: {old.name[:12]}")
+
+    def prune_temp_cache_dirs(self) -> list[Path]:
+        """Remove leftover hidden temporary folders under this package cache."""
+        root = self.cache_root()
+        if not root.is_dir():
+            return []
+        removed = []
+        for dirpath, dirnames, _filenames in os.walk(root):
+            base = Path(dirpath)
+            for name in list(dirnames):
+                if not name.startswith("."):
+                    continue
+                path = base / name
+                try:
+                    if path.is_symlink():
+                        path.unlink()
+                    else:
+                        shutil.rmtree(path)
+                    removed.append(path)
+                    dirnames.remove(name)
+                except OSError as exc:
+                    print(f"      warning: could not remove temp cache {name}: {exc}")
+        return removed
 
     def prune_cache(self, keep: int | None = None, current_key: str | None = None) -> list[Path]:
-        """Remove old build-key cache folders and keep at most keep newest."""
+        """Remove old build-key cache folders and leftover hidden temp folders."""
         if keep is None:
             keep = getattr(self.args, "cache_keep", DEFAULT_CACHE_KEEP)
         keep = max(1, int(keep))
         root = self.cache_root()
         if not root.is_dir():
             return []
+        removed_temp = self.prune_temp_cache_dirs()
         entries = []
         for path in root.iterdir():
             if not path.is_dir() or path.name.startswith("."):
@@ -1229,7 +1256,7 @@ class DebianOptimizerAgent:
                 removed.append(path)
             except OSError as exc:
                 print(f"      warning: could not remove old cache {path.name[:12]}: {exc}")
-        return removed
+        return removed_temp + removed
 
     def tests_cache_key(self, build_key: str) -> str:
         payload = {
