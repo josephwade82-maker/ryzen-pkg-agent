@@ -799,6 +799,31 @@ class StageCacheTest(unittest.TestCase):
             sbuild_key = self.agent.build_cache_key()
         self.assertNotEqual(dpkg_key, sbuild_key)
 
+    def test_build_cache_key_includes_sandbox_identity(self):
+        versions = {"gcc": "13.2", "sbuild": "0.91"}
+        with mock.patch.object(self.agent, "toolchain_versions", return_value=versions):
+            base = self.agent.build_cache_key()
+            self.agent.series = "resolute"
+            self.assertNotEqual(self.agent.build_cache_key(), base)
+            self.agent.series = "noble"
+            self.agent.chroot = SimpleNamespace(root=Path("/sysroot/a"), series="noble")
+            chroot_a = self.agent.build_cache_key()
+            self.assertNotEqual(chroot_a, base)
+            self.agent.chroot = SimpleNamespace(root=Path("/sysroot/b"), series="noble")
+            self.assertNotEqual(self.agent.build_cache_key(), chroot_a)
+            self.agent.chroot = None
+
+    def test_build_cache_key_includes_compiler_and_sbuild_versions(self):
+        with mock.patch.object(self.agent, "toolchain_versions",
+                               return_value={"gcc": "13.2", "sbuild": "0.91"}):
+            base = self.agent.build_cache_key()
+        with mock.patch.object(self.agent, "toolchain_versions",
+                               return_value={"gcc": "14.1", "sbuild": "0.91"}):
+            self.assertNotEqual(self.agent.build_cache_key(), base)
+        with mock.patch.object(self.agent, "toolchain_versions",
+                               return_value={"gcc": "13.2", "sbuild": "0.92"}):
+            self.assertNotEqual(self.agent.build_cache_key(), base)
+
     def test_build_cache_prunes_old_keys(self):
         self.agent.args = parse_args([
             "--package", "demo", "--sandbox", "host", "--cache-keep", "2"

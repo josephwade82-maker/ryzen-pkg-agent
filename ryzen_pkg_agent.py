@@ -1098,7 +1098,45 @@ class DebianOptimizerAgent:
     def cache_root(self) -> Path:
         return self.work / "cache" / self.pkg
 
+    def sandbox_identity(self) -> dict[str, str]:
+        """Return the sandbox mode, release, and chroot root identity."""
+        chroot = getattr(self, "chroot", None)
+        release = getattr(chroot, "series", None) or getattr(self, "series", None) or ""
+        if chroot:
+            return {
+                "mode": "chroot",
+                "root": str(getattr(chroot, "root", "")),
+                "release": release,
+            }
+        return {"mode": "host", "release": release}
+
+    def toolchain_versions(self) -> dict[str, str]:
+        """Return versions of the tools that can change build output."""
+        tools = ["gcc", "g++", "ld", "make", "ccache", "dpkg-buildpackage", "sbuild"]
+        script = "\n".join(
+            f'if command -v {tool} >/dev/null 2>&1; then '
+            f'printf "{tool}=%s\\n" "$({tool} --version 2>&1 | head -n 1)"; '
+            f'else printf "{tool}=missing\\n"; fi'
+            for tool in tools
+        )
+        chroot = getattr(self, "chroot", None)
+        if chroot:
+            rc, out, _ = chroot.run(["sh", "-c", script], env=self.clean_env())
+        else:
+            rc, out, _ = run(["sh", "-c", script])
+        versions = {tool: "unknown" for tool in tools}
+        if rc == 0:
+            for line in out.splitlines():
+                if "=" not in line:
+                    continue
+                name, version = line.split("=", 1)
+                if name in versions:
+                    versions[name] = version.strip() or "unknown"
+        return versions
+
     def build_cache_key(self) -> str:
+        versions = self.toolchain_versions()
+        release = getattr(getattr(self, "chroot", None), "series", None) or getattr(self, "series", None) or ""
         payload = {
             "schema": CACHE_SCHEMA,
             "package": self.pkg,
@@ -1108,6 +1146,11 @@ class DebianOptimizerAgent:
             "plan": {key: value for key, value in self.plan.items() if key != "notes"},
             "linker_flag": self.linker_flag,
             "builder": self.builder_tool(),
+            "sandbox": self.sandbox_identity(),
+            "release": release,
+            "compiler_version": versions.get("gcc", "unknown"),
+            "sbuild_version": versions.get("sbuild", "unknown"),
+            "toolchain": versions,
             "build_vars": self.build_vars(),
             "pgo_workload": getattr(self.args, "pgo_workload", None),
         }
