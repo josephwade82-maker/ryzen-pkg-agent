@@ -521,6 +521,34 @@ class CleanChroot:
         if rc != 0:
             raise RuntimeError("Could not install Build-Depends in the chroot:\n" + tail(err or out, 2000))
 
+    def package_versions(self) -> dict[str, str]:
+        """Return installed package versions in the chroot."""
+        rc, out, err = self.run(["dpkg-query", "-W", "-f", r"${Package} ${Version}\n"])
+        if rc != 0:
+            raise RuntimeError("dpkg-query failed in the chroot:\n" + tail(err or out, 1500))
+        versions = {}
+        for line in out.splitlines():
+            parts = line.split(" ", 1)
+            if len(parts) == 2:
+                versions[parts[0]] = parts[1]
+        return versions
+
+    def remove_packages(self, names: list[str]) -> None:
+        rc, out, err = self.run(
+            self.apt("purge", "-y", "--no-install-recommends", *names), preload=self.use_preload
+        )
+        if rc != 0:
+            raise RuntimeError("Could not remove Build-Depends from the chroot:\n" + tail(err or out, 2000))
+
+    def restore_packages(self, versions: dict[str, str]) -> None:
+        specs = [f"{name}={version}" for name, version in sorted(versions.items())]
+        rc, out, err = self.run(
+            self.apt("install", "-y", "--no-install-recommends", "--allow-downgrades", *specs),
+            preload=self.use_preload,
+        )
+        if rc != 0:
+            raise RuntimeError("Could not restore chroot packages:\n" + tail(err or out, 2000))
+
 
 class DebianOptimizerAgent:
     def __init__(self, args: argparse.Namespace):
@@ -613,6 +641,42 @@ class DebianOptimizerAgent:
         rel = Path(path).resolve().relative_to(self.pkg_work.resolve())
         return "/build" + ("/" + str(rel) if str(rel) != "." else "")
 
+    def chroot_journal_path(self) -> Path | None:
+        return (self.chroot.root / ".ryzen-build-deps.json") if self.chroot else None
+
+    def update_chroot_journal(self, added: list[str], changed: dict[str, str]) -> None:
+        """Record packages installed for this run so they can be removed later."""
+        path = self.chroot_journal_path()
+        if path is None or (not added and not changed):
+            return
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"added": [], "changed": {}}
+        data["added"] = sorted(set(data.get("added", [])) | set(added))
+        for name, version in changed.items():
+            data.setdefault("changed", {}).setdefault(name, version)
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    def cleanup_chroot_packages(self) -> None:
+        """Remove Build-Depends installed by this or an interrupted run."""
+        if not self.chroot or not self.chroot.exists():
+            return
+        path = self.chroot_journal_path()
+        if path is None or not path.exists():
+            return
+        data = json.loads(path.read_text(encoding="utf-8"))
+        added = data.get("added", [])
+        changed = data.get("changed", {})
+        try:
+            if added:
+                print(f"      Removing Build-Depends from the chroot: {' '.join(added)}")
+                self.chroot.remove_packages(added)
+            if changed:
+                print(f"      Restoring chroot packages: {' '.join(changed)}")
+                self.chroot.restore_packages(changed)
+        except RuntimeError as exc:
+            print(f"      Could not clean the chroot: {exc}")
+            return
+        path.unlink(missing_ok=True)
+
     def install_build_deps(self) -> None:
         """Check Build-Depends in the clean chroot and install what is missing."""
         if not self.chroot:
@@ -629,13 +693,22 @@ class DebianOptimizerAgent:
             raise RuntimeError("dpkg-checkbuilddeps failed in the chroot:\n" + tail(err or out, 1500))
         specs = parse_dep_specs(match.group(1))
         print(f"      Installing Build-Depends in the chroot: {' '.join(specs)}")
+        before = self.chroot.package_versions()
         self.chroot.apt_satisfy(specs)
+        after = self.chroot.package_versions()
+        added = sorted(set(after) - set(before))
+        changed = {
+            name: before[name]
+            for name in sorted(set(before) & set(after))
+            if before[name] != after[name]
+        }
+        self.update_chroot_journal(added, changed)
         rc, out, err = self.chroot.run(
             ["dpkg-checkbuilddeps"], env=self.clean_env(), cwd=self.pkg_dir, bind=self.pkg_work
         )
         if rc != 0:
             raise RuntimeError("Build-Depends are still not met in the chroot:\n" + tail(err or out, 1500))
-        self.state["stages"]["build_deps"] = {"ok": True, "installed": specs}
+        self.state["stages"]["build_deps"] = {"ok": True, "installed": specs, "packages": added}
 
     # --- stage 1: fetch ----------------------------------------------------
     def fetch_source(self) -> None:
@@ -803,12 +876,8 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
             self.success_log = log
         return rc == 0, out + "\n" + err
 
-    @staticmethod
-    def _diff_path_problem(path: str) -> str | None:
-        return cve_patch.diff_path_problem(path)
-
-    def valid_diff(self, diff: str) -> str | None:
-        return cve_patch.valid_diff(diff)
+    def valid_diff(self, diff: str, pkg_dir: Path | None = None) -> str | None:
+        return cve_patch.valid_diff(diff, pkg_dir)
 
     def repair(self, attempt: int, build_output: str) -> bool:
         if not self.llm.available():
@@ -835,7 +904,7 @@ Reply with the diff only."""
         except RuntimeError as exc:
             print(f"      LLM repair call failed: {exc}")
             return False
-        problem = self.valid_diff(diff)
+        problem = self.valid_diff(diff, self.pkg_dir)
         if problem:
             print(f"      Rejected the LLM diff: {problem}")
             return False
@@ -1341,46 +1410,52 @@ Reply with the diff only."""
         }
 
     def run(self) -> None:
-        self.check_host_arch()
-        self.prepare_sandbox()
-        self.fetch_source()
-        self.make_plan()
-        self.check_cves()
-        if self.args.pgo_workload:
-            self.build_pgo()
-        else:
-            self.build_with_repair()
-        self.run_tests()
-        # Tests gate the result: the build is not a success unless the suite passed.
-        tests = self.state["stages"].get("tests", {})
-        if tests.get("ok") is not True:
+        try:
+            self.check_host_arch()
+            self.prepare_sandbox()
+            # Remove packages left by an interrupted run before this run starts.
+            self.cleanup_chroot_packages()
+            self.fetch_source()
+            self.make_plan()
+            self.check_cves()
+            if self.args.pgo_workload:
+                self.build_pgo()
+            else:
+                self.build_with_repair()
+            self.run_tests()
+            # Tests gate the result: the build is not a success unless the suite passed.
+            tests = self.state["stages"].get("tests", {})
+            if tests.get("ok") is not True:
+                self.save_state()
+                runs = tests.get("runs", [])
+                logs = ", ".join(r["log"] for r in runs)
+                reason = runs[-1]["reason"] if runs else "no test result"
+                if self.state.get("cve_patched"):
+                    raise RuntimeError(
+                        "CVE patches were applied, but the test suite did not pass on the patched tree. "
+                        f"The patched build is not a success ({reason}). Logs: {logs}"
+                    )
+                if reason == "no test suite found":
+                    raise RuntimeError(
+                        "No test suite found for this package, so the tuned build cannot be accepted. "
+                        "Add --test-cmd CMD to run the package's own test suite."
+                    )
+                if reason == "no test output":
+                    raise RuntimeError(
+                        "The test command produced no test output, so the test gate cannot prove that "
+                        "tests ran. Logs: " + logs
+                    )
+                raise RuntimeError("Tests failed on the tuned build. Logs: " + logs)
+            self.check_flags()
+            self.benchmark()
             self.save_state()
-            runs = tests.get("runs", [])
-            logs = ", ".join(r["log"] for r in runs)
-            reason = runs[-1]["reason"] if runs else "no test result"
             if self.state.get("cve_patched"):
-                raise RuntimeError(
-                    "CVE patches were applied, but the test suite did not pass on the patched tree. "
-                    f"The patched build is not a success ({reason}). Logs: {logs}"
-                )
-            if reason == "no test suite found":
-                raise RuntimeError(
-                    "No test suite found for this package, so the tuned build cannot be accepted. "
-                    "Add --test-cmd CMD to run the package's own test suite."
-                )
-            if reason == "no test output":
-                raise RuntimeError(
-                    "The test command produced no test output, so the test gate cannot prove that "
-                    "tests ran. Logs: " + logs
-                )
-            raise RuntimeError("Tests failed on the tuned build. Logs: " + logs)
-        self.check_flags()
-        self.benchmark()
-        self.save_state()
-        if self.state.get("cve_patched"):
-            print("NOTE: This build includes CVE patches. It is patched, not clean. "
-                  "See stages.cve_gate and stages.tests in state.json.")
-        print(f"Done. State file: {self.pkg_work / 'state.json'}")
+                print("NOTE: This build includes CVE patches. It is patched, not clean. "
+                      "See stages.cve_gate and stages.tests in state.json.")
+            print(f"Done. State file: {self.pkg_work / 'state.json'}")
+        finally:
+            # A later run must start from the same clean package set.
+            self.cleanup_chroot_packages()
 
 
 def parse_args(argv=None) -> argparse.Namespace:

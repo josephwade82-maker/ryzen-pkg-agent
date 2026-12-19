@@ -89,6 +89,9 @@ silently using a host library, and the `.deb` cannot link to host-only files.
 3. The source tree and work directory are bind-mounted at `/build` inside the chroot.
    `dpkg-checkbuilddeps` runs there. Missing packages are installed with
    `apt-get satisfy` inside the chroot, so the package's `Build-Depends` are met.
+   The agent records the packages added for the run and removes them when the
+   run ends, so each run starts from the same clean package set. If a run is
+   interrupted, the next run removes the leftover packages before it starts.
 4. `dpkg-buildpackage`, PGO passes, the test stage, CVE patch application and LLM
    patch application run inside the chroot with a minimal environment. Nothing from the host `PATH`,
    `CFLAGS`, `LD_LIBRARY_PATH` or `DPKG_ADMINDIR` reaches the build. For these
@@ -245,8 +248,9 @@ commands, then any build log line. It prints one of three results and saves it i
 - Banned flags are removed: `-ffast-math`, `-Ofast`, `-fno-stack-*`,
   `-D_FORTIFY_SOURCE=0` and similar. The LLM cannot re-enable them.
 - The agent checks CVE patches and LLM diffs before it applies them. It rejects
-  absolute paths, `..`, `debian/changelog`, `.git`, symlinks, and rename or copy
-  headers in `diff --git` form. Path checks use normalized paths, so
+  absolute paths, `..`, `debian/changelog`, `.git`, symlinks created or changed by
+  the diff, paths that follow a source-tree symlink outside the source tree, and
+  rename or copy headers in `diff --git` form. Path checks use normalized paths, so
   `a/./debian/changelog` is still rejected. Hunk content is not read as a header,
   and a hunk with wrong line counts is rejected. The patch must then pass a
   `--dry-run` in the same sandbox. In chroot mode CVE and LLM patches run inside
