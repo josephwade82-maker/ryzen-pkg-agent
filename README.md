@@ -329,11 +329,15 @@ python3 check_launchpad_fallback.py --sysroot /path/to/chroot
 
 `check_chroot.py` runs all five chroot-backed self-checks in order against one
 chroot. When `--sysroot` is not given, it finds the chroot (or chroots) under
-the work directory, including per-check subdirectories. Before and after each
-check, it looks for a Build-Depends journal (`.ryzen-build-deps.json`) or backup
-folder (`.ryzen-build-deps-debs`) in each chroot. A chroot with either one is
-dirty. The script reports `FAIL: dirty chroot` and exits with code 1 if a check
-fails or the chroot is dirty:
+the work directory, including per-check subdirectories. Before each check, it
+saves the installed package list from `/var/lib/dpkg/status` for each existing
+chroot. After each check, it compares the package list and looks for a
+Build-Depends journal (`.ryzen-build-deps.json`) or backup folder
+(`.ryzen-build-deps-debs`). A chroot with a changed package list or either one
+of those is dirty. New chroots created during a check have no saved before list,
+so only their journal and backup folder are checked. The script reports
+`FAIL: dirty chroot` and exits with code 1 if a check fails or the chroot is
+dirty:
 
 ```bash
 python3 check_chroot.py --sysroot /path/to/chroot --arch native

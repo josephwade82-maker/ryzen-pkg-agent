@@ -6,11 +6,13 @@ baseline cleanup, and Launchpad fallback download checks. Each check must exit
 with code 0. The checks run one at a time and share one work directory, so
 they use the same clean chroot. The Launchpad check needs network access.
 
-Before and after each check, this script looks for a Build-Depends journal
-(`.ryzen-build-deps.json`) or backup folder (`.ryzen-build-deps-debs`) in the
-chroot. A chroot with either one is dirty. The script reports it and fails.
-When --sysroot is not given, the script finds chroots under the work directory,
-including chroots in per-check subdirectories.
+Before each check, this script saves the installed package list of each existing
+chroot from /var/lib/dpkg/status. After each check, it compares the package list
+and looks for a Build-Depends journal (.ryzen-build-deps.json) or backup folder
+(.ryzen-build-deps-debs). A chroot with a changed package list or either one of
+those is dirty. The script reports it and fails. When --sysroot is not given,
+the script finds chroots under the work directory, including chroots in
+per-check subdirectories.
 
 Usage: python3 check_chroot.py [--work-dir DIR] [--sysroot DIR] [--arch native]
 """
@@ -34,6 +36,7 @@ CHECKS = (
 
 JOURNAL = ".ryzen-build-deps.json"
 BACKUP_DIR = ".ryzen-build-deps-debs"
+STATUS = Path("var/lib/dpkg/status")
 
 
 def chroot_roots(work: Path, sysroot: str | None) -> list[Path]:
@@ -56,6 +59,46 @@ def chroot_roots(work: Path, sysroot: str | None) -> list[Path]:
                     found.append(path)
             dirnames[:] = []
     return sorted(found)
+
+
+def chroot_packages(root: Path) -> dict[str, str]:
+    """Read package names, architectures, states, and versions from dpkg status."""
+    path = root / STATUS
+    if not path.is_file():
+        return {}
+    packages = {}
+    for block in path.read_text(encoding="utf-8", errors="replace").split("\n\n"):
+        fields = {}
+        for line in block.splitlines():
+            if line[:1].isspace() or ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            fields[key.strip()] = value.strip()
+        if "Package" not in fields or "Version" not in fields:
+            continue
+        key = fields["Package"]
+        if fields.get("Architecture"):
+            key += ":" + fields["Architecture"]
+        packages[key] = fields.get("Status", "") + " " + fields["Version"]
+    return packages
+
+
+def package_diff(before: dict[str, str], after: dict[str, str]) -> str:
+    added = sorted(set(after) - set(before))
+    removed = sorted(set(before) - set(after))
+    changed = [
+        f"{name}: {before[name]} -> {after[name]}"
+        for name in sorted(set(before) & set(after))
+        if before[name] != after[name]
+    ]
+    parts = []
+    if added:
+        parts.append("added: " + ", ".join(added))
+    if removed:
+        parts.append("removed: " + ", ".join(removed))
+    if changed:
+        parts.append("changed: " + ", ".join(changed))
+    return "; ".join(parts)
 
 
 def dirty_entries(roots: list[Path]) -> list[Path]:
@@ -92,6 +135,8 @@ def main() -> int:
             failed.append(label)
             continue
 
+        packages_before = {root: chroot_packages(root) for root in roots}
+
         cmd = [sys.executable, str(here / script), "--work-dir", str(work)]
         if args.sysroot:
             cmd += ["--sysroot", args.sysroot]
@@ -100,11 +145,22 @@ def main() -> int:
         print(f"=== {label} ({script}) ===", flush=True)
         proc = subprocess.run(cmd)
 
-        dirty = dirty_entries(chroot_roots(work, args.sysroot))
+        after_roots = chroot_roots(work, args.sysroot)
+        dirty = dirty_entries(after_roots)
+        changed = []
+        for root in after_roots:
+            if root in packages_before:
+                diff = package_diff(packages_before[root], chroot_packages(root))
+                if diff:
+                    changed.append(f"{root}: {diff}")
         if dirty:
             print(f"FAIL: dirty chroot after {label}: a Build-Depends journal or "
                   "backup folder was left behind: "
                   + ", ".join(str(path) for path in dirty), flush=True)
+            failed.append(label)
+        elif changed:
+            print(f"FAIL: dirty chroot after {label}: package list changed: "
+                  + "; ".join(changed), flush=True)
             failed.append(label)
         elif proc.returncode == 0:
             print(f"PASS: {label}\n", flush=True)

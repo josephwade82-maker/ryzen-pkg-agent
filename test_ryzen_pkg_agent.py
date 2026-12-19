@@ -4,11 +4,14 @@
 import contextlib
 import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
+import check_chroot
 import check_launchpad_fallback as lp
 import cve_patch
 from ryzen_pkg_agent import (
@@ -237,6 +240,48 @@ class HyperfineJsonTest(unittest.TestCase):
             }],
         }
         self.assertEqual(parse_hyperfine_timings(data), {"stock": (0.002, 0.0)})
+
+
+class CheckChrootPackagesTest(unittest.TestCase):
+    @staticmethod
+    def status(*packages):
+        return "\n\n".join(
+            f"Package: {name}\nStatus: install ok installed\nArchitecture: amd64\nVersion: {version}"
+            for name, version in packages
+        ) + "\n"
+
+    def test_package_diff_reports_added_removed_and_changed(self):
+        before = {"foo:amd64": "install ok installed 1.0", "bar:amd64": "install ok installed 2.0"}
+        after = {"foo:amd64": "install ok installed 1.1", "baz:amd64": "install ok installed 3.0"}
+        diff = check_chroot.package_diff(before, after)
+        self.assertIn("added: baz:amd64", diff)
+        self.assertIn("removed: bar:amd64", diff)
+        self.assertIn("changed: foo:amd64: install ok installed 1.0 -> install ok installed 1.1", diff)
+
+    def test_main_fails_when_a_check_leaves_a_package(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        work = Path(tmp.name)
+        root = work / "sysroot" / "noble-amd64"
+        status = root / "var" / "lib" / "dpkg" / "status"
+        status.parent.mkdir(parents=True)
+        status.write_text(self.status(("foo", "1.0")), encoding="utf-8")
+        (root / ".ryzen-chroot").touch()
+
+        def fake_check(cmd, **kwargs):
+            status.write_text(self.status(("foo", "1.0"), ("leftover", "1.0")), encoding="utf-8")
+            return SimpleNamespace(returncode=0)
+
+        output = io.StringIO()
+        with mock.patch.object(check_chroot, "CHECKS", (("fake", "fake_check.py", False),)), \
+             mock.patch.object(check_chroot.subprocess, "run", side_effect=fake_check), \
+             mock.patch.object(sys, "argv", [
+                 "check_chroot.py", "--work-dir", str(work), "--sysroot", str(root),
+             ]), contextlib.redirect_stdout(output):
+            rc = check_chroot.main()
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL: dirty chroot after fake: package list changed", output.getvalue())
+        self.assertIn("added: leftover:amd64", output.getvalue())
 
 
 class CompareTimingsTest(unittest.TestCase):
