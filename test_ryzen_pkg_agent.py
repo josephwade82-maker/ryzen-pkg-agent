@@ -791,6 +791,14 @@ class StageCacheTest(unittest.TestCase):
         self.agent.plan["extra_cflags"] = "-fno-plt"
         self.assertNotEqual(self.agent.build_cache_key(), first)
 
+    def test_build_cache_key_includes_builder(self):
+        self.agent.args.builder = "dpkg"
+        dpkg_key = self.agent.build_cache_key()
+        with mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value="/usr/bin/sbuild"):
+            self.agent.args.builder = "sbuild"
+            sbuild_key = self.agent.build_cache_key()
+        self.assertNotEqual(dpkg_key, sbuild_key)
+
     def test_build_cache_prunes_old_keys(self):
         self.agent.args = parse_args([
             "--package", "demo", "--sandbox", "host", "--cache-keep", "2"
@@ -910,6 +918,9 @@ class PackagingToolsTest(unittest.TestCase):
             self.agent.args.builder = "auto"
             self.agent.chroot = object()
             self.assertEqual(self.agent.builder_tool(), "dpkg-buildpackage")
+            self.agent.args.builder = "sbuild"
+            with self.assertRaisesRegex(RuntimeError, "--sandbox host"):
+                self.agent.builder_tool()
         with mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value=None):
             self.agent.chroot = None
             self.agent.args.builder = "auto"
@@ -936,9 +947,16 @@ class PackagingToolsTest(unittest.TestCase):
         text = config.read_text(encoding="utf-8")
         self.assertIn("DEB_CFLAGS_APPEND", text)
         self.assertIn("-march=native", text)
+        self.assertNotIn("purge_session", text)
         self.assertNotIn("sk-secret-do-not-copy", text)
         self.assertEqual(self.agent.success_log, self.pkg_work / "build-1.log")
         self.assertTrue((self.pkg_work / "build-1.log").is_file())
+
+    def test_builder_env_must_be_valid(self):
+        with mock.patch.dict(os.environ, {"RYZEN_BUILDER": "bogus"}), \
+             contextlib.redirect_stderr(io.StringIO()), \
+             self.assertRaises(SystemExit):
+            parse_args(["--package", "demo"])
 
     def test_reprepro_publishes_debs_and_skips_when_missing(self):
         deb = self.pkg_work / "demo_1.0_amd64.deb"

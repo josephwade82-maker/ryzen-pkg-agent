@@ -1107,6 +1107,7 @@ class DebianOptimizerAgent:
             "source_hash": source_tree_hash(self.pkg_dir),
             "plan": {key: value for key, value in self.plan.items() if key != "notes"},
             "linker_flag": self.linker_flag,
+            "builder": self.builder_tool(),
             "build_vars": self.build_vars(),
             "pgo_workload": getattr(self.args, "pgo_workload", None),
         }
@@ -1957,6 +1958,11 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
         if choice == "dpkg":
             return "dpkg-buildpackage"
         if choice == "sbuild":
+            if getattr(self, "chroot", None) is not None:
+                raise RuntimeError(
+                    "--builder sbuild requires --sandbox host. The managed chroot "
+                    "uses dpkg-buildpackage."
+                )
             return "sbuild"
         if getattr(self, "chroot", None) is None and shutil.which("sbuild"):
             return "sbuild"
@@ -1971,10 +1977,8 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
             "CC", "CXX", "SOURCE_DATE_EPOCH",
         )
         lines = [
-            "$batch_mode = 1;",
             "$run_lintian = 0;",
             "$run_autopkgtest = 0;",
-            "$purge_session = 'always';",
             "$build_environment = {",
         ]
         for key in keys:
@@ -2924,6 +2928,8 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error("--benchmark-runs must be 1 or more")
     if args.cache_keep < 1:
         parser.error("--cache-keep must be 1 or more")
+    if args.builder not in ("auto", "dpkg", "sbuild"):
+        parser.error("RYZEN_BUILDER must be auto, dpkg, or sbuild")
     return args
 
 

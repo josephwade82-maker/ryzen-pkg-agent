@@ -226,8 +226,9 @@ The agent uses these packaging and profiling tools when they are available:
 - `sbuild`: with `--builder auto` and `--sandbox host`, the agent runs `sbuild`
   if it is installed. The agent writes `sbuild.conf` with the tuned compiler and
   linker flags and passes it through `SBUILD_CONFIG`. `--builder sbuild` forces
-  `sbuild`; `--builder dpkg` keeps `dpkg-buildpackage`. A build in the managed
-  clean chroot uses `dpkg-buildpackage` inside that chroot. `setup_toolchain.sh`
+  `sbuild` and requires `--sandbox host`; `--builder dpkg` keeps
+  `dpkg-buildpackage`. A build in the managed clean chroot uses
+  `dpkg-buildpackage` inside that chroot. `setup_toolchain.sh`
   installs `sbuild`, `mmdebstrap`, and `uidmap`.
 - `reprepro`: after a successful build, the agent publishes the built `.deb`
   files into `WORK_DIR/repo` (or `--repo-dir DIR`) with `reprepro includedeb`.
