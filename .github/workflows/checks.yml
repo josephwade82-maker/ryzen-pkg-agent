@@ -17,3 +17,42 @@ jobs:
         run: python3 -m unittest discover -s . -p 'test_*.py'
       - name: Run offline pipeline check
         run: sudo env PYTHONDONTWRITEBYTECODE=1 python3 check_pipeline.py --work-dir /tmp/ryzen-pipeline-check --arch native
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build Docker image
+        run: docker build -t ryzen-agent:ci .
+      - name: Check Docker image entrypoint
+        run: docker run --rm ryzen-agent:ci --help > /dev/null
+
+  hyperfine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        hyperfine: ["1.20.0", "2.0.0"]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download hyperfine ${{ matrix.hyperfine }}
+        id: download
+        run: |
+          set -euo pipefail
+          version="${{ matrix.hyperfine }}"
+          dest="$RUNNER_TEMP/hyperfine-$version"
+          mkdir -p "$dest"
+          url="https://github.com/sharkdp/hyperfine/releases/download/v${version}/hyperfine-v${version}-x86_64-unknown-linux-musl.tar.gz"
+          if ! curl -fsSL --retry 2 -o "$RUNNER_TEMP/hyperfine-$version.tar.gz" "$url"; then
+            echo "::warning::Could not download hyperfine ${version}; skipping benchmark check."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tar -xzf "$RUNNER_TEMP/hyperfine-$version.tar.gz" -C "$dest" --strip-components=1
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "binary=$dest/hyperfine" >> "$GITHUB_OUTPUT"
+      - name: Run benchmark check with real hyperfine
+        if: steps.download.outputs.skip != 'true'
+        run: python3 check_benchmark_real.py --hyperfine "${{ steps.download.outputs.binary }}"
