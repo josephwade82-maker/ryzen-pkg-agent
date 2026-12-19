@@ -8,9 +8,10 @@ Sources, tried in order:
   3. Upstream commit links on the Debian security tracker CVE page (cgit,
      git.kernel.org, GitHub, GitLab).
 
-A patch must pass `patch -p1 --dry-run` (or -p0) before it is applied. A patch
-that does not apply is reported, not forced. CVE data comes from the Debian
-security tracker JSON file, cached for a few hours.
+A patch path must stay inside the source tree, and a patch must pass
+`patch -p1 --dry-run` (or -p0) before it is applied. A patch that does not
+apply is reported, not forced. CVE data comes from the Debian security tracker
+JSON file, cached for a few hours.
 """
 
 from __future__ import annotations
@@ -276,8 +277,13 @@ def mark_quilt_applied(pkg_dir: Path, name: str) -> None:
         applied.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def diff_path_problem(path: str) -> str | None:
-    """Check one path from a diff header. Return an error text, or None."""
+def diff_path_problem(path: str, pkg_dir: Path | None = None) -> str | None:
+    """Check one path from a diff header. Return an error text, or None.
+
+    When `pkg_dir` is given, also reject a path that follows a symlink out of
+    the source tree. `patch` follows symlinks, so a symlink in the tree can
+    otherwise point a write at a writable path outside it (for example /tmp).
+    """
     if path == "/dev/null":
         return None
     if path.startswith(("a/", "b/")):
@@ -292,10 +298,18 @@ def diff_path_problem(path: str) -> str | None:
     rel = str(PurePosixPath(path))
     if rel == "debian/changelog" or ".git" in parts:
         return f"diff touches a protected file: {path}"
+    if pkg_dir is not None:
+        root = Path(pkg_dir).resolve()
+        try:
+            target = (root / rel).resolve()
+        except (OSError, RuntimeError):
+            return f"unsafe path in diff: {path}"
+        if not target.is_relative_to(root):
+            return f"unsafe path in diff: {path} escapes the source tree through a symlink"
     return None
 
 
-def valid_diff(diff: str) -> str | None:
+def valid_diff(diff: str, pkg_dir: Path | None = None) -> str | None:
     """Return an error text when the diff is not safe to apply."""
     header = False
     old_left = new_left = 0
@@ -325,7 +339,7 @@ def valid_diff(diff: str) -> str | None:
         elif line.startswith(("--- ", "+++ ")):
             header = True
             path = line[4:].split("\t")[0].strip()
-            problem = diff_path_problem(path)
+            problem = diff_path_problem(path, pkg_dir)
             if problem:
                 return problem
         elif line.startswith("diff --git "):
@@ -333,7 +347,7 @@ def valid_diff(diff: str) -> str | None:
             if len(tokens) != 2 or not tokens[0].startswith("a/") or not tokens[1].startswith("b/"):
                 return f"unsupported diff --git header: {line[:80]}"
             for path in tokens:
-                problem = diff_path_problem(path)
+                problem = diff_path_problem(path, pkg_dir)
                 if problem:
                     return problem
         elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ", "similarity index ")):
@@ -359,7 +373,7 @@ def apply_text(pkg_dir: Path, text: str, name: str, register: bool, runner=None)
 
     `runner(cmd, text)` runs patch in a sandbox when given; it returns (rc, out, err).
     """
-    problem = valid_diff(text)
+    problem = valid_diff(text, pkg_dir)
     if problem:
         return False, f"rejected: {problem}"
     for level in ("-p1", "-p0"):
@@ -382,13 +396,6 @@ def apply_text(pkg_dir: Path, text: str, name: str, register: bool, runner=None)
         mark_quilt_applied(pkg_dir, patch_name)
         return True, f"applied ({level}) and registered as debian/patches/{patch_name}"
     return True, f"applied ({level})"
-
-
-def run_patch(pkg_dir: Path, patch: Path, dry_run: bool) -> tuple[int, str, str]:
-    cmd = ["patch", "-p1", "--forward"] + (["--dry-run"] if dry_run else [])
-    text = patch.read_text(encoding="utf-8", errors="replace")
-    proc = subprocess.run(cmd, cwd=str(pkg_dir), input=text, text=True, capture_output=True)
-    return proc.returncode, proc.stdout, proc.stderr
 
 
 def apply_patch_dir(pkg_dir: Path, patch_dir: Path, runner=None) -> list[tuple[str, bool, str]]:
