@@ -1195,7 +1195,13 @@ class DebianOptimizerAgent:
             return False, "source tree checksum mismatch"
         return True, ""
 
+    def refresh_cache_requested(self) -> bool:
+        return bool(getattr(self.args, "refresh_cache", False))
+
     def restore_build_cache(self, key: str) -> bool:
+        if self.refresh_cache_requested():
+            print("      Cache refresh: ignoring cached build.")
+            return False
         key_dir = self.cache_root() / key
         entry = key_dir / "build"
         meta_path = entry / "meta.json"
@@ -1299,6 +1305,18 @@ class DebianOptimizerAgent:
             shutil.rmtree(tmp, ignore_errors=True)
             print(f"      warning: could not save build cache: {exc}")
             return
+        if self.refresh_cache_requested():
+            for name in ("tests", "benchmark"):
+                old = cache_dir / name
+                try:
+                    if old.exists():
+                        shutil.rmtree(old)
+                        print(
+                            f"      Cache refresh: cleared old {name} cache "
+                            f"for key {key[:12]}"
+                        )
+                except OSError as exc:
+                    print(f"      warning: could not clear old {name} cache: {exc}")
         for old in self.prune_cache(current_key=key):
             if old.name.startswith("."):
                 print(f"      Build cache removed temp folder: {old.name}")
@@ -1369,6 +1387,9 @@ class DebianOptimizerAgent:
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
     def restore_test_cache(self, build_key: str, test_key: str) -> bool:
+        if self.refresh_cache_requested():
+            print("      Cache refresh: ignoring cached tests.")
+            return False
         entry = self.cache_root() / build_key / "tests" / test_key
         result_path = entry / "result.json"
         if not result_path.is_file():
@@ -1450,6 +1471,9 @@ class DebianOptimizerAgent:
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
     def restore_benchmark_cache(self, build_key: str, bench_key: str) -> bool:
+        if self.refresh_cache_requested():
+            print("      Cache refresh: ignoring cached benchmark.")
+            return False
         entry = self.cache_root() / build_key / "benchmark" / bench_key
         result_path = entry / "result.json"
         bench_json = entry / "bench.json"
@@ -3077,6 +3101,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument(
         "--cache-keep", type=int, default=DEFAULT_CACHE_KEEP, metavar="N",
         help="keep at most N newest build cache entries per package (default: 3)",
+    )
+    parser.add_argument(
+        "--refresh-cache", action="store_true",
+        help="ignore cached build, test, and benchmark results and rebuild fresh",
     )
     parser.add_argument(
         "--builder", choices=["auto", "dpkg", "sbuild"],

@@ -972,6 +972,66 @@ class StageCacheTest(unittest.TestCase):
         self.assertEqual(Path(cached["hyperfine_json"]), self.pkg_work / "bench.json")
         self.assertTrue((self.pkg_work / "bench.json").is_file())
 
+    def _save_sample_test_and_benchmark_cache(self, key):
+        test_key = self.agent.tests_cache_key(key)
+        log = self.pkg_work / "tests.log"
+        log.write_text("ok 1\n", encoding="utf-8")
+        test_result = {
+            "ok": True, "command": ["make", "check"], "directory": str(self.pkg_dir),
+            "log": str(log),
+            "runs": [{"attempt": 1, "ok": True, "reason": "tests ran",
+                      "exit_code": 0, "log": str(log)}],
+        }
+        self.agent.save_test_cache(key, test_key, test_result)
+        bench_key = self.agent.benchmark_cache_key(
+            key, "demo", 6, 2, "demo 1.0", "hyperfine 2.0.0", "c" * 64
+        )
+        out_json = self.pkg_work / "bench.json"
+        out_json.write_text('{"results": []}\n', encoding="utf-8")
+        stage = {"command": "demo", "verdict": "faster", "reliable": True,
+                 "runs": 6, "hyperfine_json": str(out_json)}
+        self.agent.save_benchmark_cache(key, bench_key, stage, out_json)
+        return test_key, bench_key
+
+    def test_refresh_cache_ignores_entries_without_deleting_them(self):
+        self.assertFalse(parse_args(["--package", "demo"]).refresh_cache)
+        self.agent.args = parse_args([
+            "--package", "demo", "--sandbox", "host", "--refresh-cache"
+        ])
+        self.assertTrue(self.agent.args.refresh_cache)
+        key = self.agent.build_cache_key()
+        (self.pkg_work / "demo_1.0_amd64.deb").write_bytes(b"debdata")
+        self.agent.save_build_cache(key)
+        test_key, bench_key = self._save_sample_test_and_benchmark_cache(key)
+
+        self.assertFalse(self.agent.restore_build_cache(key))
+        self.assertFalse(self.agent.restore_test_cache(key, test_key))
+        self.assertFalse(self.agent.restore_benchmark_cache(key, bench_key))
+        key_dir = self.agent.cache_root() / key
+        self.assertTrue((key_dir / "build" / "meta.json").is_file())
+        self.assertTrue((key_dir / "tests" / test_key / "result.json").is_file())
+        self.assertTrue((key_dir / "benchmark" / bench_key / "result.json").is_file())
+
+    def test_refresh_build_save_clears_old_tests_and_benchmark(self):
+        self.agent.args = parse_args([
+            "--package", "demo", "--sandbox", "host", "--refresh-cache"
+        ])
+        key = self.agent.build_cache_key()
+        (self.pkg_work / "demo_1.0_amd64.deb").write_bytes(b"debdata")
+        test_key, bench_key = self._save_sample_test_and_benchmark_cache(key)
+        key_dir = self.agent.cache_root() / key
+        self.assertTrue((key_dir / "tests").is_dir())
+        self.assertTrue((key_dir / "benchmark").is_dir())
+
+        self.agent.save_build_cache(key)
+        self.assertTrue((key_dir / "build" / "meta.json").is_file())
+        self.assertFalse((key_dir / "tests").exists())
+        self.assertFalse((key_dir / "benchmark").exists())
+
+        # An interrupted refresh leaves no old test or benchmark entry for a later run.
+        self.agent.args.refresh_cache = False
+        self.assertFalse(self.agent.restore_test_cache(key, test_key))
+        self.assertFalse(self.agent.restore_benchmark_cache(key, bench_key))
 
 
 class PackagingToolsTest(unittest.TestCase):
