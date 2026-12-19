@@ -26,7 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from functools import cmp_to_key
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 TRACKER_JSON = "https://security-tracker.debian.org/tracker/data/json"
 TRACKER_CVE = "https://security-tracker.debian.org/tracker/{cve}"
@@ -276,25 +276,106 @@ def mark_quilt_applied(pkg_dir: Path, name: str) -> None:
         applied.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def apply_text(pkg_dir: Path, text: str, name: str, register: bool) -> tuple[bool, str]:
-    """Dry-run a patch, apply it when clean, and register it when asked."""
+def diff_path_problem(path: str) -> str | None:
+    """Check one path from a diff header. Return an error text, or None."""
+    if path == "/dev/null":
+        return None
+    if path.startswith(("a/", "b/")):
+        path = path[2:]
+    if path.startswith("/"):
+        return f"unsafe path in diff: {path}"
+    # PurePosixPath folds "//" and "." parts, so "a/./debian/changelog"
+    # maps to "debian/changelog" and cannot bypass the protected check.
+    parts = PurePosixPath(path).parts
+    if not parts or ".." in parts:
+        return f"unsafe path in diff: {path}"
+    rel = str(PurePosixPath(path))
+    if rel == "debian/changelog" or ".git" in parts:
+        return f"diff touches a protected file: {path}"
+    return None
+
+
+def valid_diff(diff: str) -> str | None:
+    """Return an error text when the diff is not safe to apply."""
+    header = False
+    old_left = new_left = 0
+    for line in diff.splitlines():
+        if old_left or new_left:
+            # Inside a hunk, lines are content, not headers.
+            if line.startswith("\\"):
+                continue
+            if line.startswith(" "):
+                old_left -= 1
+                new_left -= 1
+            elif line.startswith("-"):
+                old_left -= 1
+            elif line.startswith("+"):
+                new_left -= 1
+            else:
+                return f"bad hunk line: {line[:80]}"
+            if old_left < 0 or new_left < 0:
+                return f"bad hunk line counts: {line[:80]}"
+            continue
+        if line.startswith("@@"):
+            match = re.match(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", line)
+            if not match:
+                return f"bad hunk header: {line[:80]}"
+            old_left = int(match.group(1)) if match.group(1) is not None else 1
+            new_left = int(match.group(2)) if match.group(2) is not None else 1
+        elif line.startswith(("--- ", "+++ ")):
+            header = True
+            path = line[4:].split("\t")[0].strip()
+            problem = diff_path_problem(path)
+            if problem:
+                return problem
+        elif line.startswith("diff --git "):
+            tokens = line[len("diff --git "):].split(" ")
+            if len(tokens) != 2 or not tokens[0].startswith("a/") or not tokens[1].startswith("b/"):
+                return f"unsupported diff --git header: {line[:80]}"
+            for path in tokens:
+                problem = diff_path_problem(path)
+                if problem:
+                    return problem
+        elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ", "similarity index ")):
+            return f"unsupported diff header: {line[:80]}"
+        elif line.startswith(("new file mode 120000", "new mode 120000")):
+            return "diff creates a symlink"
+    if old_left or new_left:
+        return "truncated hunk"
+    if not header:
+        return "no unified diff headers found"
+    return None
+
+
+def _run_patch(cmd: list[str], pkg_dir: Path, text: str, runner):
+    if runner is not None:
+        return runner(cmd, text)
+    proc = subprocess.run(cmd, cwd=str(pkg_dir), input=text, text=True, capture_output=True)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def apply_text(pkg_dir: Path, text: str, name: str, register: bool, runner=None) -> tuple[bool, str]:
+    """Check paths, dry-run a patch, apply it when clean, and register it when asked.
+
+    `runner(cmd, text)` runs patch in a sandbox when given; it returns (rc, out, err).
+    """
+    problem = valid_diff(text)
+    if problem:
+        return False, f"rejected: {problem}"
     for level in ("-p1", "-p0"):
-        proc = subprocess.run(
-            ["patch", level, "--forward", "--dry-run"], cwd=str(pkg_dir), input=text,
-            text=True, capture_output=True,
-        )
-        if proc.returncode == 0:
+        cmd = ["patch", level, "--forward", "--batch", "--dry-run"]
+        rc, out, err = _run_patch(cmd, pkg_dir, text, runner)
+        if rc == 0:
             break
-        if "previously applied" in (proc.stdout + proc.stderr).lower():
+        if "previously applied" in (out + err).lower():
             return True, "already applied"
     else:
-        detail = " ".join((proc.stderr or proc.stdout).split())[:200]
+        detail = " ".join((err or out).split())[:200]
         return False, f"does not apply cleanly: {detail}"
-    proc = subprocess.run(
-        ["patch", level, "--forward"], cwd=str(pkg_dir), input=text, text=True, capture_output=True
-    )
-    if proc.returncode != 0:
-        return False, "apply failed: " + " ".join((proc.stderr or proc.stdout).split())[:200]
+    cmd = ["patch", level, "--forward", "--batch"]
+    rc, out, err = _run_patch(cmd, pkg_dir, text, runner)
+    if rc != 0:
+        return False, "apply failed: " + " ".join((err or out).split())[:200]
     if register:
         patch_name = unique_patch_name(pkg_dir, name)
         register_quilt_patch_text(pkg_dir, patch_name, text)
@@ -310,7 +391,7 @@ def run_patch(pkg_dir: Path, patch: Path, dry_run: bool) -> tuple[int, str, str]
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def apply_patch_dir(pkg_dir: Path, patch_dir: Path) -> list[tuple[str, bool, str]]:
+def apply_patch_dir(pkg_dir: Path, patch_dir: Path, runner=None) -> list[tuple[str, bool, str]]:
     """Apply local CVE-*.patch / CVE-*.diff files from patch_dir to pkg_dir."""
     results: list[tuple[str, bool, str]] = []
     if not patch_dir.is_dir():
@@ -324,13 +405,14 @@ def apply_patch_dir(pkg_dir: Path, patch_dir: Path) -> list[tuple[str, bool, str
     for patch in files:
         name = patch.stem + ".patch" if patch.suffix == ".diff" else patch.name
         text = patch.read_text(encoding="utf-8", errors="replace")
-        ok, msg = apply_text(pkg_dir, text, name, register=uses_quilt(pkg_dir))
+        ok, msg = apply_text(pkg_dir, text, name, register=uses_quilt(pkg_dir), runner=runner)
         results.append((patch.name, ok, msg))
     return results
 
 
 # --- main entry point --------------------------------------------------------
-def auto_patch(pkg_dir: Path, pkg: str, version: str, series: str, cache_dir: Path, say=print) -> list[dict]:
+def auto_patch(pkg_dir: Path, pkg: str, version: str, series: str, cache_dir: Path, say=print,
+               runner=None) -> list[dict]:
     """Fetch, check and apply official patches for each CVE that affects `version`."""
     tracker = load_tracker(cache_dir)
     cves = open_cves(pkg, version, tracker)
@@ -379,7 +461,7 @@ def auto_patch(pkg_dir: Path, pkg: str, version: str, series: str, cache_dir: Pa
         for source, patches in groups.items():
             applied, already, notes = [], 0, []
             for name, text in patches:
-                ok, msg = apply_text(pkg_dir, text, name, register=quilt)
+                ok, msg = apply_text(pkg_dir, text, name, register=quilt, runner=runner)
                 if not ok:
                     notes.append(f"{name}: {msg}")
                 elif msg == "already applied":

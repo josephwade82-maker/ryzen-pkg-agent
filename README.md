@@ -89,8 +89,8 @@ silently using a host library, and the `.deb` cannot link to host-only files.
 3. The source tree and work directory are bind-mounted at `/build` inside the chroot.
    `dpkg-checkbuilddeps` runs there. Missing packages are installed with
    `apt-get satisfy` inside the chroot, so the package's `Build-Depends` are met.
-4. `dpkg-buildpackage`, PGO passes, the test stage and LLM patch application run
-   inside the chroot with a minimal environment. Nothing from the host `PATH`,
+4. `dpkg-buildpackage`, PGO passes, the test stage, CVE patch application and LLM
+   patch application run inside the chroot with a minimal environment. Nothing from the host `PATH`,
    `CFLAGS`, `LD_LIBRARY_PATH` or `DPKG_ADMINDIR` reaches the build. For these
    steps the chroot root filesystem is mounted read-only. Only the bind mount
    (source and work files), the ccache directory, a fresh `/tmp` and `/dev/shm`
@@ -150,8 +150,12 @@ official patches in this order:
 3. **Upstream commit**: links on the tracker's CVE page for cgit, `git.kernel.org`,
    GitHub (`.patch`) and GitLab (`.diff`) commits.
 
-Every patch must pass `patch -p1 --dry-run` (or `-p0`) against your source tree
-before it is applied. Applied patches go to `debian/patches/` and `debian/patches/series`
+Every patch is checked before it is applied: it must pass the same path checks as
+an LLM diff (no absolute paths, `..`, symlinks, `.git` or `debian/changelog`), and
+`patch -p1 --dry-run` (or `-p0`) must pass against your source tree. In chroot
+mode the dry run and apply run inside the read-only chroot with only the source
+tree writable, so a patch cannot write outside it; with `--sandbox host` the checks
+still run, but there is no sandbox. Applied patches go to `debian/patches/` and `debian/patches/series`
 for quilt packages, and are marked applied in `.pc/applied-patches` so the build does
 not apply them a second time. The test stage then runs on the patched tree, so a
 patch that breaks tests fails the run. A patch that is already applied counts as applied, so
@@ -240,14 +244,15 @@ commands, then any build log line. It prints one of three results and saves it i
 
 - Banned flags are removed: `-ffast-math`, `-Ofast`, `-fno-stack-*`,
   `-D_FORTIFY_SOURCE=0` and similar. The LLM cannot re-enable them.
-- The agent checks LLM diffs before it applies them. It rejects absolute paths,
-  `..`, `debian/changelog`, `.git`, symlinks, and rename or copy headers in
-  `diff --git` form. Path checks use normalized paths, so `a/./debian/changelog`
-  is still rejected. Hunk content is not read as a header, and a hunk with wrong
-  line counts is rejected. The patch must then pass a `--dry-run` in the same
-  sandbox. In chroot mode the patch runs inside the read-only chroot with only
-  the source tree writable (see "Clean chroot"). With `--sandbox host` the patch
-  runs on the host source tree with the same checks.
+- The agent checks CVE patches and LLM diffs before it applies them. It rejects
+  absolute paths, `..`, `debian/changelog`, `.git`, symlinks, and rename or copy
+  headers in `diff --git` form. Path checks use normalized paths, so
+  `a/./debian/changelog` is still rejected. Hunk content is not read as a header,
+  and a hunk with wrong line counts is rejected. The patch must then pass a
+  `--dry-run` in the same sandbox. In chroot mode CVE and LLM patches run inside
+  the read-only chroot with only the source tree writable (see "Clean chroot").
+  With `--sandbox host` the patch runs on the host source tree with the same
+  checks.
 - `DEB_*_APPEND` reaches packages that use `dpkg-buildflags` through `dh`. A package
   with hand-written `debian/rules` that never calls `dpkg-buildflags` will not get
   the extra flags. The flag check reports this as `NOT TUNED` when compile commands

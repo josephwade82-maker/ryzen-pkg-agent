@@ -43,7 +43,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 import cve_patch
 
@@ -730,10 +730,19 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
         print("[3/7] Fetching official security patches for open CVEs...")
         version = self.source_version()
         self.state["stages"]["cves_version"] = version
+        runner = None
+        if self.chroot:
+            def runner(cmd, text):
+                # Dry-run and apply with a read-only root and only the source
+                # tree (bound at /build) writable.
+                return self.chroot.run(
+                    cmd, env=self.clean_env(), cwd=self.pkg_dir,
+                    bind=self.pkg_dir, readonly=True, stdin_text=text,
+                )
         local = []
         if self.args.cve_patch_dir:
             print(f"      Applying local patches from {self.args.cve_patch_dir}...")
-            local = cve_patch.apply_patch_dir(self.pkg_dir, Path(self.args.cve_patch_dir))
+            local = cve_patch.apply_patch_dir(self.pkg_dir, Path(self.args.cve_patch_dir), runner=runner)
             for name, ok, msg in local:
                 print(f"      {'applied' if ok else 'SKIPPED'} {name}: {msg}")
             self.state["stages"]["local_cve_patches"] = [
@@ -742,7 +751,7 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
         try:
             results = cve_patch.auto_patch(
                 self.pkg_dir, self.pkg, version, self.series, self.work / "cve-cache",
-                say=lambda line: print(f"      {line}"),
+                say=lambda line: print(f"      {line}"), runner=runner,
             )
         except OSError as exc:
             print(f"      CVE stage skipped: {exc}")
@@ -796,73 +805,10 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
 
     @staticmethod
     def _diff_path_problem(path: str) -> str | None:
-        """Check one path from a diff header. Return an error text, or None."""
-        if path == "/dev/null":
-            return None
-        if path.startswith(("a/", "b/")):
-            path = path[2:]
-        if path.startswith("/"):
-            return f"unsafe path in diff: {path}"
-        # PurePosixPath folds "//" and "." parts, so "a/./debian/changelog"
-        # maps to "debian/changelog" and cannot bypass the protected check.
-        parts = PurePosixPath(path).parts
-        if not parts or ".." in parts:
-            return f"unsafe path in diff: {path}"
-        rel = str(PurePosixPath(path))
-        if rel == "debian/changelog" or ".git" in parts:
-            return f"diff touches a protected file: {path}"
-        return None
+        return cve_patch.diff_path_problem(path)
 
     def valid_diff(self, diff: str) -> str | None:
-        """Return an error text when the diff is not safe to apply."""
-        header = False
-        old_left = new_left = 0
-        for line in diff.splitlines():
-            if old_left or new_left:
-                # Inside a hunk, lines are content, not headers.
-                if line.startswith("\\"):
-                    continue
-                if line.startswith(" "):
-                    old_left -= 1
-                    new_left -= 1
-                elif line.startswith("-"):
-                    old_left -= 1
-                elif line.startswith("+"):
-                    new_left -= 1
-                else:
-                    return f"bad hunk line: {line[:80]}"
-                if old_left < 0 or new_left < 0:
-                    return f"bad hunk line counts: {line[:80]}"
-                continue
-            if line.startswith("@@"):
-                match = re.match(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", line)
-                if not match:
-                    return f"bad hunk header: {line[:80]}"
-                old_left = int(match.group(1)) if match.group(1) is not None else 1
-                new_left = int(match.group(2)) if match.group(2) is not None else 1
-            elif line.startswith(("--- ", "+++ ")):
-                header = True
-                path = line[4:].split("\t")[0].strip()
-                problem = self._diff_path_problem(path)
-                if problem:
-                    return problem
-            elif line.startswith("diff --git "):
-                tokens = line[len("diff --git "):].split(" ")
-                if len(tokens) != 2 or not tokens[0].startswith("a/") or not tokens[1].startswith("b/"):
-                    return f"unsupported diff --git header: {line[:80]}"
-                for path in tokens:
-                    problem = self._diff_path_problem(path)
-                    if problem:
-                        return problem
-            elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ", "similarity index ")):
-                return f"unsupported diff header: {line[:80]}"
-            elif line.startswith(("new file mode 120000", "new mode 120000")):
-                return "diff creates a symlink"
-        if old_left or new_left:
-            return "truncated hunk"
-        if not header:
-            return "no unified diff headers found"
-        return None
+        return cve_patch.valid_diff(diff)
 
     def repair(self, attempt: int, build_output: str) -> bool:
         if not self.llm.available():
