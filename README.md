@@ -21,7 +21,7 @@ use **Ubuntu 26.04 LTS** instead. The scripts also work there (GCC 15.2, LLVM 21
 | `Dockerfile` | Ubuntu 26.10 image with the full toolchain. |
 | `setup_toolchain.sh` | Installs the same tools on an Ubuntu 26.10 or 26.04 host and enables `deb-src`. |
 | `check_test_gate.py` | Self-check: a tuned build with broken behavior must fail the test gate. |
-| `check_pipeline.py` | Self-check: the full pipeline runs offline with a fake LLM server and a fixture package. |
+| `check_pipeline.py` | Self-check: the full pipeline runs offline with a fake LLM server, fixture package, and fake sbuild, reprepro, and pperf (sampler) commands. |
 | `check_cve_sandbox.py` | Self-check: a CVE patch cannot follow a source-tree symlink to `/tmp` inside the chroot. |
 | `check_build_deps_cleanup.py` | Self-check: failed and killed Build-Depends installs are cleaned from the saved baseline by a fresh agent. |
 | `check_launchpad_fallback.py` | Self-check: cleanup restores an old package version with a real Launchpad download when APT no longer offers it. |
@@ -347,12 +347,15 @@ needs no real LLM key and no network access. The fake server returns a plan
 with an extra compiler flag, then a repair diff after the first build fails on a
 compile error. The check requires two build attempts, the repair patch file, a
 passing test stage, a `TUNED` flag check, a benchmark stage, and a `provenance.json`
-manifest with artifact checksums, versions, flags, CVE details, and benchmark results. A small host
-wrapper named `hyperfine` and a stock `pipecheck` program in the check's own
-`PATH` let the benchmark run on hosts without `hyperfine`. The fake hyperfine
+manifest with artifact checksums, versions, flags, CVE details, benchmark results,
+profile details, and repository details. Small wrappers named `hyperfine`,
+`sbuild`, `reprepro`, and `sampler` (the EECS-NTNU pperf command) in the check's
+own `PATH` let the benchmark and new stages run offline. The fake hyperfine
 records its arguments and runs each command once. The check requires the stock
 and tuned commands in the recorded arguments, so a broken benchmark command
-fails the check. Run it on a host with a prepared chroot:
+fails the check. A second host pass with `--builder sbuild` runs the fake sbuild
+command and requires its build, profile, repository, and provenance results.
+Run it on a host with a prepared chroot:
 
 ```bash
 python3 check_pipeline.py --sysroot /path/to/chroot --arch native

@@ -4,9 +4,9 @@
 The fake server answers the plan and repair requests like an OpenAI-compatible
 LLM. The fixture build fails first, the fake LLM sends a repair diff, the next
 build passes, tests pass, the flags check passes, and a fake hyperfine runs the
-benchmark. The fake hyperfine records its arguments and runs each command once,
-and the check requires the stock and tuned commands to be present. No real LLM
-key and no network access are needed.
+benchmark. Fake sbuild, reprepro, and pperf (sampler) commands run the new
+stages end to end: a chroot pass uses dpkg, and a host pass uses sbuild. No real
+LLM key and no network access are needed.
 
 Usage: python3 check_pipeline.py [--work-dir DIR] [--sysroot DIR] [--arch native]
 """
@@ -72,7 +72,7 @@ Source: pipecheck
 Section: devel
 Priority: optional
 Maintainer: Test <test@example.com>
-Build-Depends: debhelper-compat (= 13), gcc, make
+Build-Depends: gcc, make
 Standards-Version: 4.6.0
 Rules-Requires-Root: no
 
@@ -83,7 +83,26 @@ Description: offline pipeline self-check
  Test package for check_pipeline.py.
 """
 
-RULES = "#!/usr/bin/make -f\n%:\n\tdh $@\n"
+RULES = """\
+#!/usr/bin/make -f
+export DEB_CFLAGS_MAINT_APPEND = $(DEB_CFLAGS_APPEND)
+export DEB_LDFLAGS_MAINT_APPEND = $(DEB_LDFLAGS_APPEND)
+ARCH := $(shell dpkg-architecture -qDEB_HOST_ARCH)
+
+build:
+\t$(MAKE) CFLAGS="$(CFLAGS) $(DEB_CFLAGS_MAINT_APPEND)" LDFLAGS="$(LDFLAGS) $(DEB_LDFLAGS_MAINT_APPEND)" pipecheck
+
+binary: build
+\tinstall -D -m0755 pipecheck debian/pipecheck/usr/bin/pipecheck
+\tmkdir -p debian/pipecheck/DEBIAN
+\tprintf 'Package: pipecheck\\nVersion: 1.0\\nArchitecture: %s\\nMaintainer: Test <test@example.com>\\nDescription: offline pipeline self-check\\n' "$(ARCH)" > debian/pipecheck/DEBIAN/control
+\tdpkg-deb --root-owner-group --build debian/pipecheck ../pipecheck_1.0_$(ARCH).deb
+\techo "pipecheck_1.0_$(ARCH).deb devel optional" > debian/files
+
+clean:
+\trm -f pipecheck
+\trm -rf debian/pipecheck debian/files
+"""
 
 CHANGELOG = """\
 pipecheck (1.0) noble; urgency=low
@@ -149,6 +168,65 @@ else
 fi
 """
 
+SBUILD_WRAPPER = """\
+#!/usr/bin/env python3
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+base = Path(__file__).resolve().parent
+config = os.environ.get("SBUILD_CONFIG", "")
+text = Path(config).read_text(encoding="utf-8") if config and Path(config).is_file() else ""
+env = os.environ.copy()
+for key, value in re.findall(r"'([^']+)'\\s*=>\\s*'([^']*)'", text):
+    env[key] = value
+(base / "sbuild-args.json").write_text(
+    json.dumps({"argv": sys.argv[1:], "config": config, "config_text": text,
+                "cflags": env.get("DEB_CFLAGS_APPEND", "")}),
+    encoding="utf-8",
+)
+proc = subprocess.run(
+    ["dpkg-buildpackage", "-us", "-uc", "-b", "-d"],
+    env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+)
+sys.stdout.write(proc.stdout)
+sys.exit(proc.returncode)
+"""
+
+REPREPRO_WRAPPER = """\
+#!/usr/bin/env python3
+import json
+import sys
+from pathlib import Path
+
+base = Path(__file__).resolve().parent
+args = sys.argv[1:]
+(base / "reprepro-args.json").write_text(json.dumps(args), encoding="utf-8")
+if "--basedir" in args:
+    repo = Path(args[args.index("--basedir") + 1])
+    (repo / "pool" / "main").mkdir(parents=True, exist_ok=True)
+print("fake reprepro included the package")
+"""
+
+SAMPLER_WRAPPER = """\
+#!/usr/bin/env python3
+import json
+import sys
+from pathlib import Path
+
+base = Path(__file__).resolve().parent
+args = sys.argv[1:]
+(base / "sampler-args.json").write_text(json.dumps(args), encoding="utf-8")
+if "-o" in args:
+    out = Path(args[args.index("-o") + 1])
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(b"fake pperf profile")
+print("fake pperf sampler collected samples")
+"""
+
 
 class CheckFailure(RuntimeError):
     pass
@@ -167,7 +245,6 @@ def write_fixture(root: Path) -> Path:
     (pkg / "debian" / "control").write_text(CONTROL, encoding="utf-8")
     (pkg / "debian" / "rules").write_text(RULES, encoding="utf-8")
     (pkg / "debian" / "rules").chmod(0o755)
-    (pkg / "debian" / "install").write_text("pipecheck usr/bin\n", encoding="utf-8")
     (pkg / "debian" / "changelog").write_text(CHANGELOG, encoding="utf-8")
     (pkg / "debian" / "source" / "format").write_text("3.0 (native)\n", encoding="utf-8")
     return pkg
@@ -176,7 +253,11 @@ def write_fixture(root: Path) -> Path:
 def write_tool_bin(root: Path) -> Path:
     bin_dir = root / "bin"
     bin_dir.mkdir(parents=True)
-    for name, text in (("hyperfine", HYPERFINE), ("pipecheck", STOCK_PROGRAM)):
+    for name, text in (
+        ("hyperfine", HYPERFINE), ("pipecheck", STOCK_PROGRAM),
+        ("sbuild", SBUILD_WRAPPER), ("reprepro", REPREPRO_WRAPPER),
+        ("sampler", SAMPLER_WRAPPER),
+    ):
         path = bin_dir / name
         path.write_text(text, encoding="utf-8")
         path.chmod(0o755)
@@ -230,6 +311,30 @@ def run_pipeline(work: Path, argv: list[str], fixture: Path) -> tuple[DebianOpti
     return agent, output.getvalue(), error
 
 
+def check_tool_stages(agent: DebianOptimizerAgent, manifest: dict, label: str) -> None:
+    stages = agent.state["stages"]
+    profile = stages.get("pperf", {})
+    require(profile.get("ok") is True and profile.get("tool") == "sampler"
+            and profile.get("fallback") is False,
+            f"{label}: pperf stage failed: {profile}")
+    profile_data = agent.pkg_work / "pperf.data"
+    require(Path(str(profile.get("data", ""))) == profile_data and profile_data.is_file(),
+            f"{label}: pperf profile was not saved: {profile}")
+    pperf_log = agent.pkg_work / "pperf.log"
+    require(pperf_log.is_file() and "fake pperf sampler collected samples" in pperf_log.read_text(encoding="utf-8"),
+            f"{label}: pperf log is missing or empty")
+    repo = stages.get("repo", {})
+    require(repo.get("ok") is True, f"{label}: reprepro stage failed: {repo}")
+    require((agent.pkg_work / "reprepro.log").is_file(),
+            f"{label}: reprepro log was not saved")
+    distributions = Path(str(repo.get("path", ""))) / "conf" / "distributions"
+    require(distributions.is_file(), f"{label}: reprepro distributions file missing")
+    require(manifest.get("performance_profile", {}).get("tool") == "sampler",
+            f"{label}: provenance is missing the pperf profile")
+    require(manifest.get("repository", {}).get("ok") is True,
+            f"{label}: provenance is missing the repository")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--work-dir", help="work directory (default: a temporary directory)")
@@ -240,7 +345,7 @@ def main() -> int:
     base = tempfile.mkdtemp(prefix="pipelinecheck-") if not args.work_dir else args.work_dir
     work = Path(base).resolve()
     if args.work_dir:
-        for name in ("pipeline", "fixture", "bin"):
+        for name in ("pipeline", "pipeline-sbuild", "fixture", "bin"):
             shutil.rmtree(work / name, ignore_errors=True)
     fixture = write_fixture(work)
     bin_dir = write_tool_bin(work)
@@ -311,6 +416,7 @@ def main() -> int:
                 f"provenance CVE patches are invalid: {manifest.get('cve_patches')}")
         require(manifest.get("benchmark", {}).get("verdict") == "faster",
                 f"provenance benchmark is invalid: {manifest.get('benchmark')}")
+        check_tool_stages(agent, manifest, "chroot pass")
         args_file = bin_dir / "hyperfine-args.json"
         require(args_file.is_file(), "fake hyperfine did not record its arguments")
         recorded = json.loads(args_file.read_text(encoding="utf-8"))
@@ -356,6 +462,39 @@ def main() -> int:
                 and resume_stages.get("benchmark", {}).get("verdict") == "faster",
                 f"benchmark was not restored from cache: {resume_stages.get('benchmark')}")
         require(not args_file.exists(), "cached benchmark still ran real hyperfine")
+
+        server.requests.clear()
+        sbuild_argv = [
+            "--package", PKG, "--arch", args.arch, "--unattended", "--no-check",
+            "--sandbox", "host", "--builder", "sbuild", "--max-retries", "1",
+            "--benchmark-cmd", "pipecheck", "--benchmark-runs", "6",
+            "--work-dir", str(work / "pipeline-sbuild"),
+        ]
+        with mock.patch.dict(os.environ, env):
+            agent_sbuild, output_sbuild, error_sbuild = run_pipeline(
+                work / "pipeline-sbuild", sbuild_argv, fixture)
+        require(error_sbuild is None, f"sbuild pipeline failed: {error_sbuild}")
+        require("Done." in output_sbuild, "sbuild pipeline did not print Done")
+        require(server.requests == ["plan", "repair"],
+                f"unexpected sbuild LLM requests: {server.requests}")
+        sbuild_stages = agent_sbuild.state["stages"]
+        sbuild_build = sbuild_stages.get("build", {})
+        require(sbuild_build.get("ok") is True and sbuild_build.get("attempts") == 2
+                and sbuild_build.get("builder") == "sbuild",
+                f"sbuild build repair did not finish on attempt 2: {sbuild_build}")
+        sbuild_data = json.loads((bin_dir / "sbuild-args.json").read_text(encoding="utf-8"))
+        require("--chroot-mode=unshare" in sbuild_data["argv"],
+                f"fake sbuild got wrong argv: {sbuild_data['argv']}")
+        require("DEB_CFLAGS_APPEND" in sbuild_data["config_text"]
+                and "-fno-plt" in sbuild_data["cflags"],
+                "fake sbuild did not get the tuned flags")
+        require("offline-test-key" not in sbuild_data["config_text"],
+                "fake sbuild config copied the LLM key")
+        sbuild_manifest = json.loads(
+            (agent_sbuild.pkg_work / "provenance.json").read_text(encoding="utf-8"))
+        require(sbuild_manifest.get("build_flags", {}).get("builder") == "sbuild",
+                f"sbuild provenance builder is wrong: {sbuild_manifest.get('build_flags')}")
+        check_tool_stages(agent_sbuild, sbuild_manifest, "sbuild pass")
     except Exception as exc:
         message = str(exc) if isinstance(exc, CheckFailure) else f"{type(exc).__name__}: {exc}"
         print(f"FAIL: {message}")
@@ -373,6 +512,8 @@ def main() -> int:
     print(f"tests: {tests.get('command')} passed")
     print(f"flags: {flags.get('reason')}")
     print(f"benchmark: stock vs tuned, verdict {bench.get('verdict')}")
+    print("pperf: fake sampler profiled the tuned command; reprepro: fake repository published")
+    print("sbuild: fake sbuild ran the host build with tuned flags and repair")
     print("resume: build, tests, and benchmark came from cache with unchanged inputs")
     print(f"provenance: {len(artifacts)} artifact(s), checksum and metadata recorded")
     print(f"PASS: full pipeline finished offline with a fake LLM. Work dir: {work}")
