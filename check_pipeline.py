@@ -281,6 +281,8 @@ def main() -> int:
         args_file = bin_dir / "hyperfine-args.json"
         require(args_file.is_file(), "fake hyperfine did not record its arguments")
         recorded = json.loads(args_file.read_text(encoding="utf-8"))
+        require("--shell=default" in recorded,
+                f"hyperfine did not get --shell=default: {recorded}")
         commands = {}
         for i, token in enumerate(recorded):
             if token == "-n" and i + 2 < len(recorded):

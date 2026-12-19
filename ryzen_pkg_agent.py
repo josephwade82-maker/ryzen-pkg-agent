@@ -1895,7 +1895,7 @@ Reply with the diff only."""
         tuned_cmd = f"PATH={shlex.quote(prefix)}:\"$PATH\" {cmd}"
         out_json = self.pkg_work / "bench.json"
         args = [
-            "hyperfine", "-S", "--warmup", "3", "--runs", "10", "--export-json", str(out_json),
+            "hyperfine", "--shell=default", "--warmup", "3", "--runs", "10", "--export-json", str(out_json),
             "-n", "stock", cmd, "-n", "tuned", tuned_cmd,
         ]
         rc, out, err = run(args, cwd=self.pkg_work)
