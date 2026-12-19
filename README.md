@@ -155,7 +155,9 @@ official patches in this order:
    GitHub (`.patch`) and GitLab (`.diff`) commits.
 
 Every patch is checked before it is applied: it must pass the same path checks as
-an LLM diff (no absolute paths, `..`, symlinks, `.git` or `debian/changelog`), and
+an LLM diff. It rejects absolute paths, `..`, `debian/changelog`, `.git`, symlinks
+created by the diff, and paths that resolve through a symlink outside the source
+tree. Symlinks that resolve inside the source tree are allowed. In addition,
 `patch -p1 --dry-run` (or `-p0`) must pass against your source tree. In chroot
 mode the dry run and apply run inside the read-only chroot with only the source
 tree writable, so a patch cannot write outside it; with `--sandbox host` the checks
@@ -261,8 +263,9 @@ commands, then any build log line. It prints one of three results and saves it i
   `-D_FORTIFY_SOURCE=0` and similar. The LLM cannot re-enable them.
 - The agent checks CVE patches and LLM diffs before it applies them. It rejects
   absolute paths, `..`, `debian/changelog`, `.git`, symlinks created or changed by
-  the diff, paths that follow a source-tree symlink outside the source tree, and
-  rename or copy headers in `diff --git` form. Path checks use normalized paths, so
+  the diff, paths that resolve through a source-tree symlink outside the source
+  tree, and rename or copy headers in `diff --git` form. Symlinks that resolve
+  inside the source tree are allowed. Path checks use normalized paths, so
   `a/./debian/changelog` is still rejected. Hunk content is not read as a header,
   and a hunk with wrong line counts is rejected. The patch must then pass a
   `--dry-run` in the same sandbox. In chroot mode CVE and LLM patches run inside
