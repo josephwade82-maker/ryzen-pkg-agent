@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run unit tests
         run: python3 -m unittest discover -s . -p 'test_*.py'
       - name: Run offline pipeline check
@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build Docker image
         run: docker build -t ryzen-agent:ci .
       - name: Check Docker image entrypoint
@@ -38,7 +38,7 @@ jobs:
       matrix:
         hyperfine: ["1.20.0", "2.0.0"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Download hyperfine ${{ matrix.hyperfine }}
         id: download
         run: |
@@ -47,12 +47,22 @@ jobs:
           dest="$RUNNER_TEMP/hyperfine-$version"
           mkdir -p "$dest"
           url="https://github.com/sharkdp/hyperfine/releases/download/v${version}/hyperfine-v${version}-x86_64-unknown-linux-musl.tar.gz"
-          if ! curl -fsSL --retry 2 -o "$RUNNER_TEMP/hyperfine-$version.tar.gz" "$url"; then
+          case "$version" in
+            1.20.0) expected="3285ec7959285288137043dd81dce0dde056227018a8277532d9a364b4f03c2b" ;;
+            2.0.0) expected="38e59087bd65520930a13cf513d8a493b7043741e8ad62349a8a9929eb61bc5c" ;;
+            *) echo "::error::No pinned SHA-256 checksum for hyperfine ${version}." >&2; exit 1 ;;
+          esac
+          archive="$RUNNER_TEMP/hyperfine-$version.tar.gz"
+          if ! curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 -o "$archive" "$url"; then
             echo "::warning::Could not download hyperfine ${version}; skipping benchmark check."
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          tar -xzf "$RUNNER_TEMP/hyperfine-$version.tar.gz" -C "$dest" --strip-components=1
+          if ! echo "${expected}  ${archive}" | sha256sum -c -; then
+            echo "::error::SHA-256 checksum mismatch for hyperfine ${version}." >&2
+            exit 1
+          fi
+          tar -xzf "$archive" -C "$dest" --strip-components=1
           echo "skip=false" >> "$GITHUB_OUTPUT"
           echo "binary=$dest/hyperfine" >> "$GITHUB_OUTPUT"
       - name: Run benchmark check with real hyperfine

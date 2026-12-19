@@ -1,6 +1,6 @@
 # Ryzen package agent, based on the latest Ubuntu release (26.10, Stonking Stingray).
 # For a long-term support base, change the tag to ubuntu:26.04.
-FROM ubuntu:26.10
+FROM ubuntu:26.10@sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd
 
 ENV DEBIAN_FRONTEND=noninteractive
 
