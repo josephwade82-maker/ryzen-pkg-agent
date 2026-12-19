@@ -791,6 +791,27 @@ class StageCacheTest(unittest.TestCase):
         self.agent.plan["extra_cflags"] = "-fno-plt"
         self.assertNotEqual(self.agent.build_cache_key(), first)
 
+    def test_build_cache_prunes_old_keys(self):
+        self.agent.args = parse_args([
+            "--package", "demo", "--sandbox", "host", "--cache-keep", "2"
+        ])
+        (self.pkg_work / "demo_1.0_amd64.deb").write_bytes(b"debdata")
+        old_key, keep_key, new_key = "a" * 64, "b" * 64, "c" * 64
+        for key, stamp in ((old_key, 1_000_000), (keep_key, 2_000_000)):
+            self.agent.save_build_cache(key)
+            os.utime(self.agent.cache_root() / key, ns=(stamp, stamp))
+        self.agent.save_build_cache(new_key)
+        root = self.agent.cache_root()
+        self.assertTrue((root / new_key / "build" / "meta.json").is_file())
+        self.assertTrue((root / keep_key / "build" / "meta.json").is_file())
+        self.assertFalse((root / old_key).exists())
+        self.assertEqual(sorted(path.name for path in root.iterdir()), sorted([keep_key, new_key]))
+
+    def test_cache_keep_must_be_positive(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                parse_args(["--package", "demo", "--cache-keep", "0"])
+
     def test_tests_cache_roundtrip(self):
         build_key = "a" * 64
         test_key = self.agent.tests_cache_key(build_key)

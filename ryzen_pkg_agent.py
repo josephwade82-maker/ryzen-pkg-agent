@@ -229,6 +229,7 @@ def sha256_file(path: Path) -> str:
 
 REDACTED = "[REDACTED]"
 CACHE_SCHEMA = 1
+DEFAULT_CACHE_KEEP = 3
 
 
 def source_tree_hash(root: Path) -> str:
@@ -1197,6 +1198,38 @@ class DebianOptimizerAgent:
         except OSError as exc:
             shutil.rmtree(tmp, ignore_errors=True)
             print(f"      warning: could not save build cache: {exc}")
+            return
+        for old in self.prune_cache(current_key=key):
+            print(f"      Build cache removed old key: {old.name[:12]}")
+
+    def prune_cache(self, keep: int | None = None, current_key: str | None = None) -> list[Path]:
+        """Remove old build-key cache folders and keep at most keep newest."""
+        if keep is None:
+            keep = getattr(self.args, "cache_keep", DEFAULT_CACHE_KEEP)
+        keep = max(1, int(keep))
+        root = self.cache_root()
+        if not root.is_dir():
+            return []
+        entries = []
+        for path in root.iterdir():
+            if not path.is_dir() or path.name.startswith("."):
+                continue
+            try:
+                mtime = path.stat().st_mtime_ns
+            except OSError:
+                continue
+            entries.append((path, mtime))
+        entries.sort(key=lambda item: (item[0].name == current_key, item[1]), reverse=True)
+        removed = []
+        for path, _mtime in entries[keep:]:
+            if path.name == current_key:
+                continue
+            try:
+                shutil.rmtree(path)
+                removed.append(path)
+            except OSError as exc:
+                print(f"      warning: could not remove old cache {path.name[:12]}: {exc}")
+        return removed
 
     def tests_cache_key(self, build_key: str) -> str:
         payload = {
@@ -2668,6 +2701,10 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="hyperfine measurement runs per command (default: 10; at least 6 for a reliable verdict)",
     )
     parser.add_argument(
+        "--cache-keep", type=int, default=DEFAULT_CACHE_KEEP, metavar="N",
+        help="keep at most N newest build cache entries per package (default: 3)",
+    )
+    parser.add_argument(
         "--sandbox", choices=["chroot", "host"], default=os.environ.get("RYZEN_SANDBOX", "chroot"),
         help="build in a clean chroot (default) or on the host (host libraries can leak)",
     )
@@ -2679,6 +2716,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.benchmark_runs < 1:
         parser.error("--benchmark-runs must be 1 or more")
+    if args.cache_keep < 1:
+        parser.error("--cache-keep must be 1 or more")
     return args
 
 
