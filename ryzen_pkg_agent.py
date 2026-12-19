@@ -2501,18 +2501,19 @@ Reply with the diff only."""
         return text, ""
 
     def run_pperf(self) -> None:
-        """Profile the tuned benchmark command with Linux perf stat."""
+        """Profile with EECS-NTNU pperf (sampler), or the named perf fallback."""
         cmd = getattr(self.args, "benchmark_cmd", None)
         bench = self.state.get("stages", {}).get("benchmark", {})
         if (not cmd or self.extract_dir is None or not isinstance(bench, dict)
                 or bench.get("error") or not bench.get("verdict")):
             return
-        exe = shutil.which("perf")
+        sampler = shutil.which("sampler")
+        perf = None if sampler else shutil.which("perf")
         print("[profile] Profiling the tuned benchmark command...")
-        if not exe:
-            print("      perf is not installed. Skipping the profile.")
+        if not sampler and not perf:
+            print("      pperf (sampler) and perf are not installed. Skipping the profile.")
             self.state["stages"]["pperf"] = {
-                "available": False, "skipped": "perf not installed",
+                "available": False, "skipped": "sampler and perf not installed",
             }
             return
         try:
@@ -2527,17 +2528,32 @@ Reply with the diff only."""
         env["PATH"] = f"{extract_dir / 'usr' / 'bin'}:{extract_dir / 'bin'}:" + env.get(
             "PATH", self.system_path()
         )
-        log = self.pkg_work / "perf.log"
-        cmd_args = [
-            exe, "stat", "-e", "cycles,instructions,branches,branch-misses",
-            "--", *tokens,
-        ]
+        profile = None
+        if sampler:
+            tool = "sampler"
+            fallback = False
+            exe = sampler
+            log = self.pkg_work / "pperf.log"
+            profile = self.pkg_work / "pperf.data"
+            cmd_args = [sampler, "-o", str(profile), "--", *tokens]
+        else:
+            tool = "perf"
+            fallback = True
+            exe = perf
+            log = self.pkg_work / "perf.log"
+            cmd_args = [
+                perf, "stat", "-e", "cycles,instructions,branches,branch-misses",
+                "--", *tokens,
+            ]
         rc, out, err = run(cmd_args, cwd=self.pkg_work, env=env)
         self.write_redacted_text(log, out + "\n" + err)
         stage = {
-            "available": True, "tool": "perf", "executable": exe, "command": cmd,
+            "available": True, "tool": tool, "fallback": fallback,
+            "executable": exe, "command": cmd,
             "ok": rc == 0, "exit_code": rc, "log": str(log),
         }
+        if profile is not None:
+            stage["data"] = str(profile)
         self.state["stages"]["pperf"] = stage
         if rc == 0:
             print(f"      Profile saved: {log}")

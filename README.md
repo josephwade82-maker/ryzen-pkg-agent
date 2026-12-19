@@ -27,7 +27,7 @@ use **Ubuntu 26.04 LTS** instead. The scripts also work there (GCC 15.2, LLVM 21
 | `check_launchpad_fallback.py` | Self-check: cleanup restores an old package version with a real Launchpad download when APT no longer offers it. |
 | `check_chroot.py` | Self-check runner: runs the test gate, full pipeline, CVE sandbox, Build-Depends cleanup, and Launchpad fallback checks in order. |
 | `check_benchmark_real.py` | Benchmark check: runs the agent benchmark with a real `hyperfine` binary and a tiny compiled C program. |
-| `check_packaging_tools.py` | Self-check: runs the sbuild, reprepro, and Linux perf (`pperf`) paths with small executable wrappers. |
+| `check_packaging_tools.py` | Self-check: runs the sbuild, reprepro, EECS-NTNU pperf (`sampler`), and Linux perf fallback paths with small executable wrappers. |
 | `verify_provenance.py` | Checks a built `.deb` against `provenance.json` and prints the review details. |
 | `check_releases.py` | Release check runner: builds or reuses a chroot for each supported Ubuntu release and runs `check_chroot.py` on each one. |
 
@@ -126,7 +126,7 @@ architecture. On success it prints the applied CVE patches, build flags, and
 benchmark result for review. If `--provenance` is omitted, it reads
 `provenance.json` next to the `.deb` file.
 
-Successful builds, passing tests, and completed benchmarks are cached under `WORK_DIR/cache/<package>/<build-key>/`. The build key covers the fetched and patched source tree, plan, build flags, target arch, and PGO workload. Test entries also include the test command, and benchmark entries include the command, run count, pinned CPU, stock binary, and hyperfine version. On the next run with the same inputs, the agent prints a cache hit and reuses the build, test result, and benchmark result. A late failure after those stages therefore does not force a full rerun. Fetch, plan, and CVE stages still run before the cache check. The agent keeps up to `N` newest build cache entries per package (default `3`, set with `--cache-keep`) and removes older key folders after saving a new build cache entry. Remove `WORK_DIR/cache` to force fresh builds and tests.
+Successful builds, passing tests, and completed benchmarks are cached under `WORK_DIR/cache/<package>/<build-key>/`. The build key covers the fetched and patched source tree, plan, build flags, target arch, builder, and PGO workload. Test entries also include the test command, and benchmark entries include the command, run count, pinned CPU, stock binary, and hyperfine version. On the next run with the same inputs, the agent prints a cache hit and reuses the build, test result, and benchmark result. A late failure after those stages therefore does not force a full rerun. Fetch, plan, and CVE stages still run before the cache check. The agent keeps up to `N` newest build cache entries per package (default `3`, set with `--cache-keep`) and removes older key folders after saving a new build cache entry. Remove `WORK_DIR/cache` to force fresh builds and tests.
 
 The agent replaces the value of `LLM_API_KEY` with `[REDACTED]` in state files, logs, error output, reports, provenance manifests, and captured subprocess output.
 
@@ -234,13 +234,19 @@ The agent uses these packaging and profiling tools when they are available:
   files into `WORK_DIR/repo` (or `--repo-dir DIR`) with `reprepro includedeb`.
   It writes `conf/distributions` for the host release codename. If `reprepro`
   is not installed or fails, the agent prints a warning and keeps the build.
-- `pperf`: in this project, `pperf` means **Linux perf**. After a successful
-  benchmark, the agent runs `perf stat -e cycles,instructions,branches,branch-misses
-  -- <command>` for the tuned command and saves the output to `perf.log`. If
-  `perf` is not installed, the profile stage is skipped. The EECS-NTNU `pperf`
-  profiler is not used. Install `linux-tools-generic` (Ubuntu) or `linux-perf`
-  (Debian) to enable the profile. The profile and repository results are
-  recorded in `state.json` and `provenance.json`.
+- `pperf`: the EECS-NTNU pperf profiler (https://github.com/EECS-NTNU/pperf).
+  It builds one executable named `sampler`. After a successful benchmark, the
+  agent runs `sampler -o pperf.data -- <command>` with the tuned command and
+  saves the output to `pperf.log`. The profile file is `pperf.data`. The agent
+  does not install `sampler`; build it from source and put it on `PATH`.
+- Linux perf fallback: if `sampler` is not installed but Linux `perf` is, the
+  agent runs `perf stat -e cycles,instructions,branches,branch-misses
+  -- <command>` with the tuned command and saves the output to `perf.log`.
+  This fallback is clearly named in `state.json` and `provenance.json` as
+  `tool: perf` with `fallback: true`. Install `linux-tools-generic` (Ubuntu)
+  or `linux-perf` (Debian) to enable it. If neither `sampler` nor `perf` is
+  installed, the profile stage is skipped. The profile and repository results
+  are recorded in `state.json` and `provenance.json`.
 
 ## What the agent changes
 
@@ -582,6 +588,8 @@ commands, then any build log line. It prints one of three results and saves it i
 - `--sandbox host` skips the clean chroot. Host libraries can then hide missing
   `Build-Depends` and leak into the result. Do not use it for final packages.
 
-## Not included
+## External tools
 
-`sbuild`, `perf` and `reprepro` (local APT repository) are not part of this starter.
+The agent calls `sbuild`, `reprepro`, EECS-NTNU pperf (`sampler`), and Linux
+`perf` when you install them. It does not install a package for them at runtime.
+See "Build tools and local repository" above.

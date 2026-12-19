@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Self-check the sbuild, reprepro, and Linux perf ("pperf") integration with real subprocesses.
+"""Self-check the sbuild, reprepro, pperf, and Linux perf fallback integration.
 
-The check creates small executable wrappers named sbuild, reprepro, and perf
-in a temporary directory, puts them first on PATH, and runs the real agent
-methods. It verifies the generated sbuild config, the reprepro command and
-repository metadata, and the Linux perf profile output. It does not need root,
-network access, or an LLM key.
+The check creates small executable wrappers named sbuild, reprepro, sampler,
+and perf in a temporary directory, puts them first on PATH, and runs the real
+agent methods. It verifies the generated sbuild config, the reprepro command
+and repository metadata, the EECS-NTNU pperf (sampler) command, and the Linux
+perf stat fallback when sampler is missing. It does not need root, network
+access, or an LLM key.
 
 Usage: python3 check_packaging_tools.py [--work-dir DIR]
 """
@@ -15,7 +16,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import stat
+import sys
 import tempfile
 from pathlib import Path
 
@@ -71,6 +74,26 @@ args = sys.argv[1:]
 print("fake perf collected samples")
 """
 
+SAMPLER_WRAPPER = """\
+#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+base = Path(__file__).resolve().parent
+args = sys.argv[1:]
+(base / "sampler-args.json").write_text(
+    json.dumps({"argv": args, "path": os.environ.get("PATH", "")}),
+    encoding="utf-8",
+)
+if "-o" in args:
+    out = Path(args[args.index("-o") + 1])
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(b"fake pperf profile")
+print("fake pperf sampler collected samples")
+"""
+
 
 class CheckFailure(RuntimeError):
     pass
@@ -83,8 +106,54 @@ def require(condition: bool, message: str) -> None:
 
 def write_wrapper(directory: Path, name: str, text: str) -> None:
     path = directory / name
+    if text.startswith("#!/usr/bin/env python3\n"):
+        text = f"#!{sys.executable}\n" + text.split("\n", 1)[1]
     path.write_text(text, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def check_sampler_case(agent: DebianOptimizerAgent, bin_dir: Path, extract: Path) -> None:
+    agent.run_pperf()
+    stage = agent.state.get("stages", {}).get("pperf", {})
+    require(stage.get("ok") is True, f"sampler stage failed: {stage}")
+    require(stage.get("tool") == "sampler",
+            f"expected EECS-NTNU pperf sampler, got {stage.get('tool')!r}")
+    require(stage.get("fallback") is False, f"sampler marked as fallback: {stage}")
+    sampler_data = json.loads((bin_dir / "sampler-args.json").read_text(encoding="utf-8"))
+    argv = sampler_data["argv"]
+    require(len(argv) >= 3 and argv[0] == "-o" and argv[2] == "--",
+            f"unexpected sampler argv: {argv}")
+    require(argv[3:] == ["demo", "--version"],
+            f"sampler got the wrong command: {argv}")
+    profile = agent.pkg_work / "pperf.data"
+    require(Path(argv[1]) == profile, f"sampler got the wrong output path: {argv[1]}")
+    require(stage.get("data") == str(profile), f"sampler data path not recorded: {stage}")
+    require(profile.is_file() and profile.read_bytes() == b"fake pperf profile",
+            "sampler profile file was not written")
+    require(sampler_data["path"].startswith(str(extract / "usr" / "bin")),
+            "sampler did not receive the tuned PATH")
+    log = agent.pkg_work / "pperf.log"
+    require(Path(stage.get("log", "")) == log and log.is_file(), "pperf log was not saved")
+
+
+def check_perf_fallback_case(agent: DebianOptimizerAgent, bin_dir: Path, extract: Path) -> None:
+    agent.run_pperf()
+    stage = agent.state.get("stages", {}).get("pperf", {})
+    require(stage.get("ok") is True, f"perf fallback failed: {stage}")
+    require(stage.get("tool") == "perf",
+            f"expected Linux perf fallback, got {stage.get('tool')!r}")
+    require(stage.get("fallback") is True, f"perf fallback is not marked: {stage}")
+    perf_data = json.loads((bin_dir / "perf-args.json").read_text(encoding="utf-8"))
+    argv = perf_data["argv"]
+    require(argv[:1] == ["stat"] and "--" in argv,
+            f"unexpected perf argv: {argv}")
+    require(argv[argv.index("--") + 1:] == ["demo", "--version"],
+            f"perf got the wrong command: {argv}")
+    require(perf_data["path"].startswith(str(extract / "usr" / "bin")),
+            "perf did not receive the tuned PATH")
+    log = agent.pkg_work / "perf.log"
+    require(Path(stage.get("log", "")) == log and log.is_file(), "perf log was not saved")
+    require("data" not in stage, "Linux perf should not write a pperf data file")
 
 
 def main() -> int:
@@ -100,6 +169,7 @@ def main() -> int:
             bin_dir.mkdir(exist_ok=True)
             write_wrapper(bin_dir, "sbuild", SBUILD_WRAPPER)
             write_wrapper(bin_dir, "reprepro", REPREPRO_WRAPPER)
+            write_wrapper(bin_dir, "sampler", SAMPLER_WRAPPER)
             write_wrapper(bin_dir, "perf", PERF_WRAPPER)
 
             old_path = os.environ.get("PATH", "")
@@ -170,23 +240,20 @@ def main() -> int:
                 agent.extract_dir = extract
                 agent.args.benchmark_cmd = "demo --version"
                 agent.state["stages"]["benchmark"] = {"verdict": "faster"}
-                agent.run_pperf()
-                pperf_stage = agent.state.get("stages", {}).get("pperf", {})
-                require(pperf_stage.get("ok") is True, f"perf stage failed: {pperf_stage}")
-                require(pperf_stage.get("tool") == "perf",
-                        f"expected Linux perf, got {pperf_stage.get('tool')!r}")
-                perf_data = json.loads((bin_dir / "perf-args.json").read_text(encoding="utf-8"))
-                argv = perf_data["argv"]
-                require(argv[:1] == ["stat"] and "--" in argv,
-                        f"unexpected perf argv: {argv}")
-                require(argv[argv.index("--") + 1:] == ["demo", "--version"],
-                        f"perf got the wrong command: {argv}")
-                tuned_prefix = str(extract / "usr" / "bin")
-                require(perf_data["path"].startswith(tuned_prefix),
-                        "perf did not receive the tuned PATH")
-                require(Path(pperf_stage.get("log", "")).is_file(), "perf log was not saved")
-                require("data" not in pperf_stage, "Linux perf should not write a pperf data file")
-                print("PASS: perf stat profiled the tuned benchmark command", flush=True)
+                check_sampler_case(agent, bin_dir, extract)
+                print("PASS: EECS-NTNU pperf (sampler) profiled the tuned benchmark command", flush=True)
+
+                perf_only_bin = root / "perf-only-bin"
+                perf_only_bin.mkdir(exist_ok=True)
+                write_wrapper(perf_only_bin, "perf", PERF_WRAPPER)
+                os.environ["PATH"] = str(perf_only_bin)
+                try:
+                    require(shutil.which("sampler") is None,
+                            "sampler unexpectedly found on PATH")
+                    check_perf_fallback_case(agent, perf_only_bin, extract)
+                finally:
+                    os.environ["PATH"] = f"{bin_dir}:{old_path}"
+                print("PASS: perf stat fallback ran when pperf sampler was missing", flush=True)
             finally:
                 os.environ["PATH"] = old_path
     except (CheckFailure, OSError, RuntimeError, ValueError) as exc:

@@ -986,12 +986,42 @@ class PackagingToolsTest(unittest.TestCase):
         self.assertEqual(self.agent.state["stages"]["repo"].get("skipped"),
                          "reprepro not installed")
 
-    def test_pperf_profiles_tuned_command_with_linux_perf(self):
-        self.agent.args.benchmark_cmd = "DEMO_FLAG=1 demo --version"
+    def prepare_pperf(self, cmd: str = "DEMO_FLAG=1 demo --version") -> Path:
+        self.agent.args.benchmark_cmd = cmd
         extract = self.pkg_work / "extracted"
-        (extract / "usr" / "bin").mkdir(parents=True)
+        (extract / "usr" / "bin").mkdir(parents=True, exist_ok=True)
         self.agent.extract_dir = extract
         self.agent.state["stages"]["benchmark"] = {"verdict": "faster"}
+        return extract
+
+    def test_pperf_uses_sampler_and_records_profile(self):
+        extract = self.prepare_pperf()
+        def which(name):
+            if name == "sampler":
+                return "/usr/local/bin/sampler"
+            if name == "perf":
+                return "/usr/bin/perf"
+            return None
+        with mock.patch.object(ryzen_pkg_agent.shutil, "which", side_effect=which), \
+             mock.patch.object(ryzen_pkg_agent, "run", return_value=(0, "samples", "")) as run_mock:
+            self.agent.run_pperf()
+        cmd = run_mock.call_args.args[0]
+        profile = self.pkg_work / "pperf.data"
+        self.assertEqual(cmd[:3], ["/usr/local/bin/sampler", "-o", str(profile)])
+        self.assertEqual(cmd[3:], ["--", "demo", "--version"])
+        env = run_mock.call_args.kwargs["env"]
+        self.assertEqual(env["DEMO_FLAG"], "1")
+        self.assertTrue(env["PATH"].startswith(str(extract / "usr" / "bin")))
+        stage = self.agent.state["stages"]["pperf"]
+        self.assertTrue(stage["ok"])
+        self.assertEqual(stage["tool"], "sampler")
+        self.assertIs(stage["fallback"], False)
+        self.assertEqual(stage["data"], str(profile))
+        self.assertEqual(Path(stage["log"]), self.pkg_work / "pperf.log")
+        self.assertTrue(Path(stage["log"]).is_file())
+
+    def test_perf_fallback_when_sampler_is_missing(self):
+        extract = self.prepare_pperf("demo --version")
         with mock.patch.object(ryzen_pkg_agent.shutil, "which",
                                side_effect=lambda name: "/usr/bin/perf" if name == "perf" else None), \
              mock.patch.object(ryzen_pkg_agent, "run", return_value=(0, "cycles 1", "")) as run_mock:
@@ -999,29 +1029,25 @@ class PackagingToolsTest(unittest.TestCase):
         cmd = run_mock.call_args.args[0]
         self.assertEqual(cmd[:2], ["/usr/bin/perf", "stat"])
         self.assertEqual(cmd[cmd.index("--") + 1:], ["demo", "--version"])
-        env = run_mock.call_args.kwargs["env"]
-        self.assertEqual(env["DEMO_FLAG"], "1")
-        self.assertTrue(env["PATH"].startswith(str(extract / "usr" / "bin")))
+        self.assertTrue(run_mock.call_args.kwargs["env"]["PATH"].startswith(
+            str(extract / "usr" / "bin")))
         stage = self.agent.state["stages"]["pperf"]
         self.assertTrue(stage["ok"])
         self.assertEqual(stage["tool"], "perf")
+        self.assertIs(stage["fallback"], True)
         self.assertNotIn("data", stage)
         self.assertEqual(Path(stage["log"]), self.pkg_work / "perf.log")
         self.assertTrue(Path(stage["log"]).is_file())
 
-    def test_pperf_ignores_eecs_tool_and_skips_without_perf(self):
-        self.agent.args.benchmark_cmd = "demo --version"
-        extract = self.pkg_work / "extracted"
-        (extract / "usr" / "bin").mkdir(parents=True)
-        self.agent.extract_dir = extract
-        self.agent.state["stages"]["benchmark"] = {"verdict": "faster"}
+    def test_pperf_skips_without_sampler_or_perf(self):
+        self.prepare_pperf("demo --version")
         with mock.patch.object(ryzen_pkg_agent.shutil, "which",
                                side_effect=lambda name: "/usr/bin/pperf" if name == "pperf" else None), \
              mock.patch.object(ryzen_pkg_agent, "run") as run_mock:
             self.agent.run_pperf()
         run_mock.assert_not_called()
         self.assertEqual(self.agent.state["stages"]["pperf"].get("skipped"),
-                         "perf not installed")
+                         "sampler and perf not installed")
 
 
 class BenchmarkOptionsTest(unittest.TestCase):
