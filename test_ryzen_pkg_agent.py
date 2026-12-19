@@ -13,8 +13,8 @@ import check_launchpad_fallback as lp
 import cve_patch
 from ryzen_pkg_agent import (
     ChrootLock, CleanChroot, DebianOptimizerAgent, compare_timings, debootstrap_package_file,
-    launchpad_deb_url_allowed, parse_apt_changes, parse_args, parse_dep_specs, sanitize_flags,
-    temporary_apt_source_list,
+    launchpad_deb_url_allowed, parse_apt_changes, parse_args, parse_dep_specs,
+    parse_hyperfine_timings, sanitize_flags, temporary_apt_source_list,
 )
 
 
@@ -181,6 +181,62 @@ class FetchSourceTest(unittest.TestCase):
         self.assertIn("no deb-src", message)
         self.assertIn("update exploded", message)
         self.assertIn("--source-dir", message)
+
+
+class HyperfineJsonTest(unittest.TestCase):
+    def test_reads_schema_1_commands(self):
+        data = {"results": [
+            {"command": "stock", "mean": 0.0030, "stddev": 0.0002},
+            {"command": "tuned", "mean": 0.0025, "stddev": 0.0001},
+        ]}
+        self.assertEqual(parse_hyperfine_timings(data), {
+            "stock": (0.0030, 0.0002), "tuned": (0.0025, 0.0001),
+        })
+
+    def test_reads_schema_2_names_and_summary(self):
+        # Shape of hyperfine 2.0.0 --export-json output.
+        data = {
+            "schema_version": 2,
+            "primary_metric": "time_wall_clock",
+            "results": [
+                {
+                    "command": "./stock --version",
+                    "name": "stock",
+                    "measurements": [
+                        {"time_wall_clock": {"value": 0.0031, "unit": "second"}},
+                        {"time_wall_clock": {"value": 0.0029, "unit": "second"}},
+                    ],
+                    "summary": {"time_wall_clock": {
+                        "unit": "second", "count": 2,
+                        "mean": 0.0030, "stddev": 0.00014,
+                    }},
+                },
+                {
+                    "command": "PATH=/tmp/tuned:$PATH ./stock --version",
+                    "name": "tuned",
+                    "measurements": [
+                        {"time_wall_clock": {"value": 0.0025, "unit": "second"}},
+                    ],
+                    "summary": {"time_wall_clock": {
+                        "unit": "second", "count": 1,
+                        "mean": 0.0025, "stddev": 0.0001,
+                    }},
+                },
+            ],
+        }
+        self.assertEqual(parse_hyperfine_timings(data), {
+            "stock": (0.0030, 0.00014), "tuned": (0.0025, 0.0001),
+        })
+
+    def test_schema_2_without_name_uses_command(self):
+        data = {
+            "schema_version": 2,
+            "results": [{
+                "command": "stock",
+                "summary": {"time_wall_clock": {"mean": 0.002, "stddev": None}},
+            }],
+        }
+        self.assertEqual(parse_hyperfine_timings(data), {"stock": (0.002, 0.0)})
 
 
 class CompareTimingsTest(unittest.TestCase):

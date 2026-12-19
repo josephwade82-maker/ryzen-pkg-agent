@@ -229,6 +229,17 @@ def run(cmd, cwd=None, env=None, stdin_file=None, stdin_text=None):
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def parse_hyperfine_timings(data: dict) -> dict[str, tuple[float, float]]:
+    """Read mean and stddev in seconds from hyperfine JSON (schema 1 or 2)."""
+    timings = {}
+    for result in data["results"]:
+        name = result.get("name") or result["command"]
+        summary = result.get("summary")
+        stats = summary["time_wall_clock"] if isinstance(summary, dict) else result
+        timings[name] = (float(stats["mean"]), float(stats["stddev"] or 0.0))
+    return timings
+
+
 def compare_timings(stock_mean: float, stock_stddev: float, tuned_mean: float,
                      tuned_stddev: float) -> tuple[float, float, bool, str]:
     """Return (change_percent, noise_seconds, reliable, verdict)."""
@@ -1884,7 +1895,7 @@ Reply with the diff only."""
         tuned_cmd = f"PATH={shlex.quote(prefix)}:\"$PATH\" {cmd}"
         out_json = self.pkg_work / "bench.json"
         args = [
-            "hyperfine", "--warmup", "3", "--runs", "10", "--export-json", str(out_json),
+            "hyperfine", "-S", "--warmup", "3", "--runs", "10", "--export-json", str(out_json),
             "-n", "stock", cmd, "-n", "tuned", tuned_cmd,
         ]
         rc, out, err = run(args, cwd=self.pkg_work)
@@ -1897,11 +1908,9 @@ Reply with the diff only."""
             }
             return
         try:
-            results = json.loads(out_json.read_text(encoding="utf-8"))["results"]
-            by_name = {r["command"]: r for r in results}
-            stock, tuned = by_name["stock"], by_name["tuned"]
-            stock_mean, stock_sd = float(stock["mean"]), float(stock["stddev"])
-            tuned_mean, tuned_sd = float(tuned["mean"]), float(tuned["stddev"])
+            timings = parse_hyperfine_timings(json.loads(out_json.read_text(encoding="utf-8")))
+            stock_mean, stock_sd = timings["stock"]
+            tuned_mean, tuned_sd = timings["tuned"]
         except (OSError, KeyError, TypeError, ValueError) as exc:
             print(f"      Could not read hyperfine output: {exc}")
             self.state["stages"]["benchmark"] = {"command": cmd, "error": "could not read hyperfine output"}

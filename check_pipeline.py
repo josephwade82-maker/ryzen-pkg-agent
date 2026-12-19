@@ -113,10 +113,21 @@ for name, command in commands.items():
         sys.stderr.write(f"fake hyperfine: {name} command failed: {command}\\n{proc.stderr}\\n")
         sys.exit(proc.returncode)
 out = args[args.index("--export-json") + 1]
-data = {"results": [
-    {"command": "stock", "mean": 0.0030, "stddev": 0.0002},
-    {"command": "tuned", "mean": 0.0025, "stddev": 0.0002},
-]}
+
+def result(name, mean):
+    return {
+        "command": commands[name],
+        "name": name,
+        "measurements": [{"time_wall_clock": {"value": mean, "unit": "second"}, "exit_code": 0}],
+        "summary": {"time_wall_clock": {"unit": "second", "count": 1,
+                                          "mean": mean, "stddev": 0.0002}},
+    }
+
+data = {
+    "schema_version": 2,
+    "primary_metric": "time_wall_clock",
+    "results": [result("stock", 0.0030), result("tuned", 0.0025)],
+}
 with open(out, "w", encoding="utf-8") as fh:
     json.dump(data, fh)
 """
