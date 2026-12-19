@@ -2500,11 +2500,6 @@ Reply with the diff only."""
             return None, f"{Path(exe).name} --version failed (exit code {rc})"
         return text, ""
 
-    def pperf_tool(self) -> tuple[str, str] | None:
-        """Return ("perf", path). In this project, pperf means Linux perf."""
-        path = shutil.which("perf")
-        return ("perf", path) if path else None
-
     def run_pperf(self) -> None:
         """Profile the tuned benchmark command with Linux perf stat."""
         cmd = getattr(self.args, "benchmark_cmd", None)
@@ -2512,33 +2507,35 @@ Reply with the diff only."""
         if (not cmd or self.extract_dir is None or not isinstance(bench, dict)
                 or bench.get("error") or not bench.get("verdict")):
             return
-        found = self.pperf_tool()
+        exe = shutil.which("perf")
         print("[profile] Profiling the tuned benchmark command...")
-        if not found:
+        if not exe:
             print("      perf is not installed. Skipping the profile.")
             self.state["stages"]["pperf"] = {
                 "available": False, "skipped": "perf not installed",
             }
             return
-        name, exe = found
         try:
             tokens = shlex.split(cmd)
         except ValueError:
             tokens = cmd.split()
         extract_dir = self.extract_dir
         env = os.environ.copy()
+        while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
+            key, value = tokens.pop(0).split("=", 1)
+            env[key] = value
         env["PATH"] = f"{extract_dir / 'usr' / 'bin'}:{extract_dir / 'bin'}:" + env.get(
             "PATH", self.system_path()
         )
         log = self.pkg_work / "perf.log"
-        args = [
+        cmd_args = [
             exe, "stat", "-e", "cycles,instructions,branches,branch-misses",
             "--", *tokens,
         ]
-        rc, out, err = run(args, cwd=self.pkg_work, env=env)
+        rc, out, err = run(cmd_args, cwd=self.pkg_work, env=env)
         self.write_redacted_text(log, out + "\n" + err)
         stage = {
-            "available": True, "tool": name, "executable": exe, "command": cmd,
+            "available": True, "tool": "perf", "executable": exe, "command": cmd,
             "ok": rc == 0, "exit_code": rc, "log": str(log),
         }
         self.state["stages"]["pperf"] = stage

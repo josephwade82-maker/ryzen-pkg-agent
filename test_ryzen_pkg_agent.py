@@ -987,7 +987,7 @@ class PackagingToolsTest(unittest.TestCase):
                          "reprepro not installed")
 
     def test_pperf_profiles_tuned_command_with_linux_perf(self):
-        self.agent.args.benchmark_cmd = "demo --version"
+        self.agent.args.benchmark_cmd = "DEMO_FLAG=1 demo --version"
         extract = self.pkg_work / "extracted"
         (extract / "usr" / "bin").mkdir(parents=True)
         self.agent.extract_dir = extract
@@ -999,12 +999,14 @@ class PackagingToolsTest(unittest.TestCase):
         cmd = run_mock.call_args.args[0]
         self.assertEqual(cmd[:2], ["/usr/bin/perf", "stat"])
         self.assertEqual(cmd[cmd.index("--") + 1:], ["demo", "--version"])
-        self.assertNotIn("pperf.data", str(self.pkg_work))
-        self.assertTrue(run_mock.call_args.kwargs["env"]["PATH"].startswith(str(extract / "usr" / "bin")))
+        env = run_mock.call_args.kwargs["env"]
+        self.assertEqual(env["DEMO_FLAG"], "1")
+        self.assertTrue(env["PATH"].startswith(str(extract / "usr" / "bin")))
         stage = self.agent.state["stages"]["pperf"]
         self.assertTrue(stage["ok"])
         self.assertEqual(stage["tool"], "perf")
         self.assertNotIn("data", stage)
+        self.assertEqual(Path(stage["log"]), self.pkg_work / "perf.log")
         self.assertTrue(Path(stage["log"]).is_file())
 
     def test_pperf_ignores_eecs_tool_and_skips_without_perf(self):
