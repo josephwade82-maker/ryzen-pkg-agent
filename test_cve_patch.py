@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for cve_patch.auto_patch with the network calls stubbed."""
 
+import socket
 import tempfile
 import unittest
 from pathlib import Path
@@ -59,6 +60,161 @@ class AutoPatchUbuntuLookupTest(unittest.TestCase):
         calls, results = self.run_auto_patch("")
         self.assertEqual(len(results), len(CVES))
         self.assertEqual(calls, {"lookup": 0, "tar": 0, "parse": 0})
+
+
+class OpenCvesReleaseTest(unittest.TestCase):
+    TRACKER = {
+        "demo": {
+            "CVE-2024-0001": {
+                "releases": {
+                    "bookworm": {"status": "resolved", "fixed_version": "1.0-1"},
+                    "trixie": {"status": "open"},
+                }
+            }
+        }
+    }
+
+    def test_matching_release_does_not_use_old_fixed_version(self):
+        # The old release has a lower fixed version, but trixie is still open.
+        results = cve_patch.open_cves("demo", "2.0-1", self.TRACKER, release="trixie")
+        self.assertEqual([r["cve"] for r in results], ["CVE-2024-0001"])
+        self.assertIsNone(results[0]["fixed_version"])
+
+    def test_matching_release_uses_its_fixed_version(self):
+        tracker = {"demo": {"CVE-2024-0001": {"releases": {
+            "bookworm": {"status": "resolved", "fixed_version": "1.0-1"},
+            "trixie": {"status": "resolved", "fixed_version": "3.0-1"},
+        }}}}
+        results = cve_patch.open_cves("demo", "2.0-1", tracker, release="trixie")
+        self.assertEqual(results[0]["fixed_version"], "3.0-1")
+        self.assertEqual(cve_patch.open_cves("demo", "3.0-1", tracker, release="trixie"), [])
+
+    def test_unknown_release_falls_back_to_all_releases(self):
+        results = cve_patch.open_cves("demo", "2.0-1", self.TRACKER, release="noble")
+        self.assertEqual(results, [])
+
+    def test_debian_release_reads_codename(self):
+        with mock.patch.object(Path, "read_text", return_value="trixie/sid\n"):
+            self.assertEqual(cve_patch.debian_release(), "trixie")
+        with mock.patch.object(Path, "read_text", side_effect=OSError):
+            self.assertIsNone(cve_patch.debian_release())
+
+
+class CveStageSkipTest(unittest.TestCase):
+    def test_cve_stage_skipped_when_version_is_unreadable(self):
+        import contextlib
+        import io
+        from ryzen_pkg_agent import DebianOptimizerAgent, parse_args
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            agent = DebianOptimizerAgent(parse_args([
+                "--package", "demo", "--default-flags", "--sandbox", "host", "--work-dir", str(work)
+            ]))
+            agent.pkg_work.mkdir(parents=True)
+            agent.pkg_dir = work / "demo-1.0"
+            agent.pkg_dir.mkdir()
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                agent.check_cves()
+            self.assertIn("CVE stage skipped", output.getvalue())
+            self.assertIn("could not read the source version", output.getvalue())
+            self.assertEqual(agent.state["stages"]["cves"], [])
+            self.assertEqual(agent.state["stages"]["cve_gate"], {"applied": []})
+            self.assertFalse(agent.state["cve_patched"])
+
+
+class UpstreamUrlTest(unittest.TestCase):
+    def test_known_hosts_become_patch_urls(self):
+        cases = {
+            "https://github.com/foo/bar/commit/abc1234":
+                "https://github.com/foo/bar/commit/abc1234.patch",
+            "https://gitlab.freedesktop.org/foo/bar/commit/abc1234":
+                "https://gitlab.freedesktop.org/foo/bar/commit/abc1234.diff",
+            "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=abc1234":
+                "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/patch/?id=abc1234",
+            "https://cgit.freedesktop.org/mesa/mesa/commit/?id=abc1234":
+                "https://cgit.freedesktop.org/mesa/mesa/patch/?id=abc1234",
+        }
+        for url, expected in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(cve_patch.to_patch_url(url), expected)
+
+    def test_unknown_or_local_hosts_are_rejected(self):
+        for url in (
+            "https://evil.example/foo/commit/abc1234",
+            "https://github.com.evil.example/foo/commit/abc1234",
+            "https://notgithub.com/foo/commit/abc1234",
+            "https://gitlab.local/foo/commit/abc1234",
+            "http://github.com/foo/commit/abc1234",
+            "http://127.0.0.1:8080/cgit/commit/abc1234",
+            "https://github.com:8443/foo/commit/abc1234",
+            "https://user@github.com/foo/commit/abc1234",
+        ):
+            with self.subTest(url=url):
+                self.assertIsNone(cve_patch.to_patch_url(url))
+
+    def test_tracker_page_links_are_filtered(self):
+        page = (
+            b'<a href="https://github.com/foo/bar/commit/abc1234">ok</a>'
+            b'<a href="http://127.0.0.1:8080/cgit/commit/abc1234">local</a>'
+            b'<a href="https://evil.example/foo/commit/abc1234">bad</a>'
+        )
+        with mock.patch.object(cve_patch, "http_get", return_value=page):
+            urls = cve_patch.upstream_patch_urls("CVE-2024-0001")
+        self.assertEqual(urls, ["https://github.com/foo/bar/commit/abc1234.patch"])
+
+
+class PublicAddressTest(unittest.TestCase):
+    def test_literal_and_local_names_are_blocked(self):
+        with mock.patch.object(
+            cve_patch.urllib.request, "build_opener", side_effect=AssertionError("network used")
+        ):
+            for url in (
+                "http://127.0.0.1:8080/x",
+                "http://[::1]:8080/x",
+                "http://localhost/x",
+                "http://10.0.0.5/x",
+                "http://192.168.1.2/x",
+                "http://169.254.169.254/latest/meta-data",
+                "http://0.0.0.0/x",
+                "http://[::ffff:127.0.0.1]/x",
+                "file:///etc/passwd",
+                "http://user:pass@example.com/x",
+            ):
+                with self.subTest(url=url):
+                    self.assertFalse(cve_patch.url_is_public(url))
+                    self.assertIsNone(cve_patch.http_get(url))
+
+    def test_host_resolving_to_private_address_is_blocked(self):
+        infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.1.2.3", 0))]
+        with (
+            mock.patch.object(cve_patch.socket, "getaddrinfo", return_value=infos),
+            mock.patch.object(
+                cve_patch.urllib.request, "build_opener", side_effect=AssertionError("network used")
+            ),
+        ):
+            self.assertFalse(cve_patch.url_is_public("https://tracker.example/x"))
+            self.assertIsNone(cve_patch.http_get("https://tracker.example/x"))
+
+    def test_host_with_any_private_address_is_blocked(self):
+        infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0)),
+        ]
+        with mock.patch.object(cve_patch.socket, "getaddrinfo", return_value=infos):
+            self.assertFalse(cve_patch.url_is_public("https://tracker.example/x"))
+
+    def test_public_host_is_allowed(self):
+        infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+        with mock.patch.object(cve_patch.socket, "getaddrinfo", return_value=infos):
+            self.assertTrue(cve_patch.url_is_public("https://tracker.example/x"))
+
+    def test_redirect_to_local_address_is_blocked(self):
+        handler = cve_patch._PublicRedirectHandler()
+        req = cve_patch.urllib.request.Request("https://github.com/x/commit/abc1234.patch")
+        with self.assertRaises(cve_patch.urllib.error.URLError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1:8080/admin")
 
 
 SAFE_PATCH = "--- a/src/a.c\n+++ b/src/a.c\n@@ -1 +1 @@\n-x\n+y\n"

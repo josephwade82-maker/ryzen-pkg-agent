@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""Fast unit tests for pure helpers and journal cleanup in ryzen_pkg_agent."""
+
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from ryzen_pkg_agent import DebianOptimizerAgent, compare_timings, parse_dep_specs, sanitize_flags
+
+
+def make_agent(pkg_dir: Path | None = None) -> DebianOptimizerAgent:
+    agent = object.__new__(DebianOptimizerAgent)
+    if pkg_dir is not None:
+        agent.pkg_dir = pkg_dir
+    return agent
+
+
+class ParseDepSpecsTest(unittest.TestCase):
+    def test_splits_packages_and_keeps_versions(self):
+        self.assertEqual(
+            parse_dep_specs("debhelper-compat (= 13) gcc make"),
+            ["debhelper-compat (= 13)", "gcc", "make"],
+        )
+
+    def test_keeps_or_groups(self):
+        self.assertEqual(
+            parse_dep_specs("libfoo-dev (>= 1.2) | libbar-dev python3:any"),
+            ["libfoo-dev (>= 1.2) | libbar-dev", "python3:any"],
+        )
+
+    def test_empty_text(self):
+        self.assertEqual(parse_dep_specs("  \n"), [])
+
+
+class CompareTimingsTest(unittest.TestCase):
+    def test_faster_and_reliable(self):
+        change, noise, reliable, verdict = compare_timings(1.0, 0.05, 0.8, 0.04)
+        self.assertAlmostEqual(change, -20.0)
+        self.assertAlmostEqual(noise, 0.05)
+        self.assertTrue(reliable)
+        self.assertEqual(verdict, "faster")
+
+    def test_slower_and_reliable(self):
+        change, _, reliable, verdict = compare_timings(1.0, 0.05, 1.2, 0.05)
+        self.assertAlmostEqual(change, 20.0)
+        self.assertTrue(reliable)
+        self.assertEqual(verdict, "slower")
+
+    def test_small_gap_is_not_reliable(self):
+        _, noise, reliable, verdict = compare_timings(1.0, 0.10, 1.05, 0.05)
+        self.assertAlmostEqual(noise, 0.10)
+        self.assertFalse(reliable)
+        self.assertEqual(verdict, "no reliable difference")
+
+
+class SanitizeFlagsTest(unittest.TestCase):
+    def test_keeps_safe_flags(self):
+        raw = "-O3 -march=native -Wl,-O1,--as-needed -fno-semantic-interposition"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(sanitize_flags(raw, "extra_cflags"), raw)
+
+    def test_drops_banned_flags(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            kept = sanitize_flags("-O3 -ffast-math -Ofast -fno-stack-protector -D_FORTIFY_SOURCE=0 -U_FORTIFY_SOURCE", "extra_cflags")
+        self.assertEqual(kept, "-O3")
+        log = out.getvalue()
+        self.assertIn("banned flag", log)
+        self.assertIn("-ffast-math", log)
+
+    def test_drops_unsafe_tokens_and_non_strings(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            kept = sanitize_flags("-O3 $(touch x) foo;bar", "extra_ldflags")
+            self.assertEqual(sanitize_flags(None, "extra_ldflags"), "")
+        self.assertEqual(kept, "-O3")
+        self.assertIn("unsafe token", out.getvalue())
+
+
+class TestRunResultTest(unittest.TestCase):
+    def test_failed_command(self):
+        self.assertEqual(
+            DebianOptimizerAgent.test_run_result(1, "PASS\n", False),
+            (False, "exit code 1"),
+        )
+
+    def test_dh_auto_test_without_runner_fails(self):
+        self.assertEqual(
+            DebianOptimizerAgent.test_run_result(0, "dh_auto_test: nothing here\n", True),
+            (False, "no test suite found"),
+        )
+
+    def test_runner_output_passes(self):
+        self.assertEqual(
+            DebianOptimizerAgent.test_run_result(0, "make -j2 check\n1 test passed\n", True),
+            (True, "tests ran"),
+        )
+
+    def test_echo_output_is_not_test_evidence(self):
+        self.assertEqual(
+            DebianOptimizerAgent.test_run_result(0, "hi\n", False),
+            (False, "no test output"),
+        )
+        self.assertFalse(DebianOptimizerAgent.tests_ran("hi\n"))
+        self.assertFalse(DebianOptimizerAgent.tests_ran("make check\n"))
+
+    def test_common_runner_result_lines_pass(self):
+        samples = (
+            "PASS: tests/hello-1\n",
+            "# TOTAL: 5\n# PASS:  4\n",
+            "1 test passed\n",
+            "All 7 tests passed\n",
+            "Ran 1 test in 0.001s\n\nOK\n",
+            "1 passed in 0.02s\n",
+            "100% tests passed, 0 tests failed out of 1\n",
+            "1/1 Test #1: add ... Passed\n",
+            "Ok: 1\n",
+            "1/1 test OK 0.01s\n",
+            "ok 1 - adds numbers\n",
+            "test result: ok. 5 passed; 0 failed\n",
+        )
+        for output in samples:
+            with self.subTest(output=output):
+                self.assertTrue(DebianOptimizerAgent.tests_ran(output))
+
+    def test_noop_or_zero_test_output_fails(self):
+        for output in (
+            "make: Nothing to be done for 'check'.\n",
+            "",
+            "no tests were found\n",
+            "Ran 0 tests in 0.000s\n\nOK\n",
+            "0 tests passed\n",
+            "1..0 # SKIP no tests\n",
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(
+                    DebianOptimizerAgent.test_run_result(0, output, False),
+                    (False, "no test output"),
+                )
+
+
+class DetectTestSuiteTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.pkg_dir = Path(tmp.name) / "demo-1.0"
+        self.pkg_dir.mkdir()
+        self.agent = make_agent(self.pkg_dir)
+
+    def test_makefile_check_and_test_targets(self):
+        (self.pkg_dir / "Makefile").write_text("check:\n\ttrue\ntest:\n\ttrue\n")
+        self.assertEqual(self.agent.detect_test_suite(), (["make", "check"], self.pkg_dir))
+
+        (self.pkg_dir / "Makefile").write_text("test:\n\ttrue\n")
+        self.assertEqual(self.agent.detect_test_suite(), (["make", "test"], self.pkg_dir))
+
+    def test_ctest_in_obj_dir(self):
+        obj = self.pkg_dir / "obj-x86_64"
+        obj.mkdir()
+        (obj / "CTestTestfile.cmake").write_text("# test file\n")
+        self.assertEqual(self.agent.detect_test_suite(), (["ctest", "--output-on-failure"], obj))
+
+    def test_meson_in_obj_dir(self):
+        obj = self.pkg_dir / "obj-meson"
+        (obj / "meson-info").mkdir(parents=True)
+        (obj / "meson-info" / "intro-tests.json").write_text("[]\n")
+        self.assertEqual(self.agent.detect_test_suite(), (["meson", "test", "--print-errorlogs"], obj))
+
+    def test_no_hook(self):
+        self.assertIsNone(self.agent.detect_test_suite())
+        (self.pkg_dir / "Makefile").write_text("all:\n\ttrue\n")
+        self.assertIsNone(self.agent.detect_test_suite())
+
+
+class FakeChroot:
+    def __init__(self, root: Path):
+        self.root = root
+        self.removed = []
+        self.restored = []
+        self.fail = ""
+        self.versions = {}
+
+    def exists(self):
+        return True
+
+    def package_versions(self):
+        return dict(self.versions)
+
+    def apt_satisfy(self, specs):
+        self.versions["partial-dep"] = "1.0"
+        raise RuntimeError("Could not install Build-Depends in the chroot:")
+
+    def run(self, cmd, **kwargs):
+        if cmd == ["dpkg-checkbuilddeps"]:
+            return 1, "Unmet build dependencies: libfoo-dev\n", ""
+        return 0, "", ""
+
+    def remove_packages(self, names):
+        if self.fail == "remove":
+            raise RuntimeError("purge failed")
+        self.removed.append(list(names))
+
+    def restore_packages(self, changed):
+        if self.fail == "restore":
+            raise RuntimeError("restore failed")
+        self.restored.append(dict(changed))
+
+
+class ChrootJournalTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.agent = make_agent()
+        self.chroot = FakeChroot(self.root)
+        self.agent.chroot = self.chroot
+        self.journal = self.root / ".ryzen-build-deps.json"
+
+    def test_update_merges_and_keeps_first_version(self):
+        self.agent.update_chroot_journal(["help2man"], {"libc6": "2.39-0ubuntu8"})
+        self.agent.update_chroot_journal(["texinfo", "help2man"], {"libc6": "2.40-1", "gcc": "15"})
+        data = json.loads(self.journal.read_text(encoding="utf-8"))
+        self.assertEqual(data["added"], ["help2man", "texinfo"])
+        self.assertEqual(data["changed"], {"libc6": "2.39-0ubuntu8", "gcc": "15"})
+        self.assertEqual(self.chroot.removed, [])
+
+    def test_cleanup_removes_packages_and_deletes_journal(self):
+        self.agent.update_chroot_journal(["help2man", "texinfo"], {"libc6": "2.39"})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.agent.cleanup_chroot_packages()
+        self.assertEqual(self.chroot.removed, [["help2man", "texinfo"]])
+        self.assertEqual(self.chroot.restored, [{"libc6": "2.39"}])
+        self.assertFalse(self.journal.exists())
+        self.assertIn("Removing Build-Depends", out.getvalue())
+
+    def test_cleanup_keeps_journal_when_purge_fails(self):
+        self.agent.update_chroot_journal(["help2man"], {})
+        self.chroot.fail = "remove"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.agent.cleanup_chroot_packages()
+        self.assertTrue(self.journal.exists())
+        self.assertIn("Could not clean the chroot", out.getvalue())
+
+    def test_cleanup_without_journal_is_a_noop(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.agent.cleanup_chroot_packages()
+        self.assertEqual(self.chroot.removed, [])
+        self.assertEqual(self.chroot.restored, [])
+
+    def test_baseline_is_saved_once(self):
+        self.chroot.versions = {"libc6": "2.39"}
+        self.assertEqual(self.agent.save_chroot_baseline(), {"libc6": "2.39"})
+        data = json.loads(self.journal.read_text(encoding="utf-8"))
+        self.assertEqual(data["baseline"], {"libc6": "2.39"})
+        self.chroot.versions = {"libc6": "2.40"}
+        self.assertEqual(self.agent.save_chroot_baseline(), {"libc6": "2.39"})
+        self.assertEqual(json.loads(self.journal.read_text(encoding="utf-8"))["baseline"], {"libc6": "2.39"})
+
+    def test_failed_install_is_cleaned_from_baseline(self):
+        self.chroot.versions = {"base": "1.0", "libc6": "2.39", "gone": "3.0"}
+        self.agent.save_chroot_baseline()
+        # Simulate a failed apt-get satisfy: one new package, one upgrade, one removal.
+        self.chroot.versions = {"base": "1.0", "libc6": "2.40", "partial": "1.0"}
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.agent.cleanup_chroot_packages()
+        self.assertEqual(self.chroot.removed, [["partial"]])
+        self.assertEqual(self.chroot.restored, [{"libc6": "2.39", "gone": "3.0"}])
+        self.assertFalse(self.journal.exists())
+
+    def test_install_build_deps_saves_baseline_before_install_fails(self):
+        self.agent.pkg_dir = self.pkg_dir = self.root / "src"
+        self.agent.pkg_work = self.root
+        self.chroot.versions = {"base": "1.0"}
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                self.agent.install_build_deps()
+        data = json.loads(self.journal.read_text(encoding="utf-8"))
+        self.assertEqual(data["baseline"], {"base": "1.0"})
+        self.assertEqual(data["added"], [])
+        self.assertEqual(self.chroot.removed, [])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.agent.cleanup_chroot_packages()
+        self.assertEqual(self.chroot.removed, [["partial-dep"]])
+        self.assertEqual(self.chroot.restored, [])
+        self.assertFalse(self.journal.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

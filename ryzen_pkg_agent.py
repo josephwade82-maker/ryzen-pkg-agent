@@ -112,17 +112,21 @@ TEST_RUNNER_RE = re.compile(
     re.M,
 )
 
-# Output lines that do not show that a test ran. An empty make check target
-# prints only "Nothing to be done", and some runners print these when no tests exist.
-NO_TEST_OUTPUT_RE = re.compile(
-    r"^\s*(?:"
-    r"dh_auto_test:\s*.*|"
-    r"(?:make(?:\[\d+\])?:\s*)?(?:Entering|Leaving) directory .*|"
-    r"make(?:\[\d+\])?:\s+(?:Nothing to be done for .*|'.*' is up to date\.)|"
-    r"no tests? (?:were )?(?:found|defined|ran).*|"
-    r"ran 0 tests.*"
-    r")\s*$",
-    re.I,
+# Result lines that show a test runner ran tests. A plain line of text, such
+# as the output of `echo hi`, is not proof. Zero-test summaries do not match.
+TEST_EVIDENCE_RE = re.compile(
+    r"(?:"
+    r"^\s*ok\s+[1-9]\d*\b|"
+    r"^\s*PASS(?:\s*:.*|\s*$)|"
+    r"^\s*#\s*(?:TOTAL|PASS):\s*[1-9]\d*\b|"
+    r"^\s*\d+/\d+\s+Test\s+#\d+:.*\bPassed\b|"
+    r"\b[1-9]\d*%\s+tests?\s+passed\b|"
+    r"\b[1-9]\d*\s+tests?\s+passed\b|"
+    r"\b[1-9]\d*\s+passed\b|"
+    r"\bRan\s+[1-9]\d*\s+tests?\b|"
+    r"^\s*Ok:\s*[1-9]\d*\s*$|"
+    r"^\s*[1-9]\d*/\d+\s+\S.*\bOK\b"
+    r")",
 )
 
 # Toolchain installed in every clean chroot. Package Build-Depends are added per run.
@@ -529,7 +533,7 @@ class CleanChroot:
         versions = {}
         for line in out.splitlines():
             parts = line.split(" ", 1)
-            if len(parts) == 2:
+            if len(parts) == 2 and parts[1].strip():
                 versions[parts[0]] = parts[1]
         return versions
 
@@ -644,6 +648,30 @@ class DebianOptimizerAgent:
     def chroot_journal_path(self) -> Path | None:
         return (self.chroot.root / ".ryzen-build-deps.json") if self.chroot else None
 
+    def write_chroot_journal(self, data: dict) -> None:
+        path = self.chroot_journal_path()
+        if path is None:
+            return
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+
+    def save_chroot_baseline(self) -> dict[str, str] | None:
+        """Save installed package versions before apt-get satisfy.
+
+        A failed or interrupted install can then be undone on the next run.
+        """
+        path = self.chroot_journal_path()
+        if path is None:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"added": [], "changed": {}}
+        if "baseline" not in data:
+            data["baseline"] = self.chroot.package_versions()
+            data.setdefault("added", [])
+            data.setdefault("changed", {})
+            self.write_chroot_journal(data)
+        return data["baseline"]
+
     def update_chroot_journal(self, added: list[str], changed: dict[str, str]) -> None:
         """Record packages installed for this run so they can be removed later."""
         path = self.chroot_journal_path()
@@ -653,7 +681,7 @@ class DebianOptimizerAgent:
         data["added"] = sorted(set(data.get("added", [])) | set(added))
         for name, version in changed.items():
             data.setdefault("changed", {}).setdefault(name, version)
-        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        self.write_chroot_journal(data)
 
     def cleanup_chroot_packages(self) -> None:
         """Remove Build-Depends installed by this or an interrupted run."""
@@ -663,12 +691,22 @@ class DebianOptimizerAgent:
         if path is None or not path.exists():
             return
         data = json.loads(path.read_text(encoding="utf-8"))
-        added = data.get("added", [])
-        changed = data.get("changed", {})
         try:
-            if added:
-                print(f"      Removing Build-Depends from the chroot: {' '.join(added)}")
-                self.chroot.remove_packages(added)
+            added = set(data.get("added", []))
+            changed = dict(data.get("changed", {}))
+            baseline = data.get("baseline")
+            if baseline:
+                # A failed install may not have recorded its packages yet.
+                # Compare with the saved baseline to find them all.
+                current = self.chroot.package_versions()
+                added |= set(current) - set(baseline)
+                for name, version in baseline.items():
+                    if version and current.get(name) != version:
+                        changed.setdefault(name, version)
+            added_list = sorted(added)
+            if added_list:
+                print(f"      Removing Build-Depends from the chroot: {' '.join(added_list)}")
+                self.chroot.remove_packages(added_list)
             if changed:
                 print(f"      Restoring chroot packages: {' '.join(changed)}")
                 self.chroot.restore_packages(changed)
@@ -693,7 +731,7 @@ class DebianOptimizerAgent:
             raise RuntimeError("dpkg-checkbuilddeps failed in the chroot:\n" + tail(err or out, 1500))
         specs = parse_dep_specs(match.group(1))
         print(f"      Installing Build-Depends in the chroot: {' '.join(specs)}")
-        before = self.chroot.package_versions()
+        before = self.save_chroot_baseline() or {}
         self.chroot.apt_satisfy(specs)
         after = self.chroot.package_versions()
         added = sorted(set(after) - set(before))
@@ -789,7 +827,7 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
         self.detect_linker()
 
     # --- stage 3: CVEs -----------------------------------------------------
-    def source_version(self) -> str:
+    def source_version(self) -> str | None:
         try:
             first = (self.pkg_dir / "debian" / "changelog").read_text(errors="replace").splitlines()[0]
             match = re.match(r"^\S+ \(([^)]+)\)", first)
@@ -797,12 +835,19 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
                 return match.group(1)
         except (OSError, IndexError):
             pass
-        return "0"
+        return None
 
     def check_cves(self) -> None:
         print("[3/7] Fetching official security patches for open CVEs...")
         version = self.source_version()
         self.state["stages"]["cves_version"] = version
+        if version is None:
+            print("      CVE stage skipped: could not read the source version from debian/changelog.")
+            self.state["stages"]["cves"] = []
+            self.state["stages"]["cve_gate"] = {"applied": []}
+            self.state["cve_patched"] = False
+            self.save_state()
+            return
         runner = None
         if self.chroot:
             def runner(cmd, text):
@@ -1066,11 +1111,8 @@ Reply with the diff only."""
 
     @staticmethod
     def tests_ran(output: str) -> bool:
-        """True when the test output has a line that shows a test ran."""
-        for line in output.splitlines():
-            if line.strip() and not NO_TEST_OUTPUT_RE.match(line):
-                return True
-        return False
+        """True when the test output has a result line from a test runner."""
+        return any(TEST_EVIDENCE_RE.search(line) for line in output.splitlines())
 
     @staticmethod
     def test_run_result(rc: int, output: str, check_runner: bool) -> tuple[bool, str]:

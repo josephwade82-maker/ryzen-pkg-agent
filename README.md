@@ -90,9 +90,11 @@ silently using a host library, and the `.deb` cannot link to host-only files.
 3. The source tree and work directory are bind-mounted at `/build` inside the chroot.
    `dpkg-checkbuilddeps` runs there. Missing packages are installed with
    `apt-get satisfy` inside the chroot, so the package's `Build-Depends` are met.
-   The agent records the packages added for the run and removes them when the
-   run ends, so each run starts from the same clean package set. If a run is
-   interrupted, the next run removes the leftover packages before it starts.
+   The agent saves the installed package list before it installs anything. It
+   records the packages added for the run and removes them when the run ends,
+   so each run starts from the same clean package set. If an install fails or a
+   run is interrupted, the next run or the cleanup at the end compares the
+   chroot with the saved list and removes or restores the leftover packages.
 4. `dpkg-buildpackage`, PGO passes, the test stage, CVE patch application and LLM
    patch application run inside the chroot with a minimal environment. Nothing from the host `PATH`,
    `CFLAGS`, `LD_LIBRARY_PATH` or `DPKG_ADMINDIR` reaches the build. For these
@@ -139,7 +141,11 @@ benchmark runs on the host, because the stock binary comes from the host.
 
 Before the build, the agent lists the CVEs that are not fixed in the fetched package
 version. It reads the Debian security tracker JSON file (about 100 MB, cached for
-6 hours in `WORK_DIR/cve-cache/`). For each open CVE (up to 10 per run), it looks for
+6 hours in `WORK_DIR/cve-cache/`). When the tracker has an entry for the Debian
+release in `/etc/debian_version` (for example `trixie` on Ubuntu 24.04), the agent
+uses only that release entry; otherwise it uses all releases. If the version in
+`debian/changelog` cannot be read, the agent skips the CVE stage with a clear
+message. For each open CVE (up to 10 per run), it looks for
 official patches in this order:
 
 1. **Debian fixed version**: the lowest fixed version from the tracker that is newer
@@ -152,7 +158,16 @@ official patches in this order:
    once per package and reuses the source for all CVEs. Patch selection is the
    same as for Debian.
 3. **Upstream commit**: links on the tracker's CVE page for cgit, `git.kernel.org`,
-   GitHub (`.patch`) and GitLab (`.diff`) commits.
+   GitHub (`.patch`) and GitLab (`.diff`) commits. The agent only fetches these
+   links over HTTPS from a fixed list of known hosts, such as `github.com`,
+   `gitlab.com`, `gitlab.freedesktop.org`, `gitlab.gnome.org`, `git.kernel.org`
+   and `cgit.freedesktop.org`. Other links on the page are skipped.
+
+Before each download, the agent resolves the host name and stops if any address
+is local, private or not public (for example `127.0.0.1`, `10.x.x.x` or
+`169.254.x.x`). It also checks every redirect target the same way. This stops a
+tracker link from pointing the agent at a local service. A DNS name that changes
+its address after the check can still point at a local address.
 
 Every patch is checked before it is applied: it must pass the same path checks as
 an LLM diff. It rejects absolute paths, `..`, `debian/changelog`, `.git`, symlinks
@@ -224,10 +239,13 @@ the clean chroot when the sandbox is on. Its output goes to `tests.log`.
 `DEB_BUILD_OPTIONS` gets no `nocheck`, so the build stage never turns the tests off
 by itself.
 
-The gate requires proof that tests ran. A command with exit code 0 fails when its
-output is empty or only shows a no-op, for example `make: Nothing to be done for
-'check'.`, `No tests were found`, or `No tests defined`. So `--test-cmd true` and an
-empty `make check` target fail the gate. A test suite that fails is run one more
+The gate requires proof that tests ran. A command with exit code 0 must print a
+result line from a common test runner. Examples are `PASS: tests/hello-1`,
+`# TOTAL: 5`, `1 test passed`, `All 7 tests passed`, `Ran 1 test` with `OK`,
+`1 passed`, `100% tests passed`, `Ok: 1`, and `ok 1 - name`. A test line with a
+count of zero does not count. Output with no such line fails, even when it is not
+empty. So `--test-cmd true`, `--test-cmd "echo hi"`, and an empty `make check`
+target fail the gate. A test suite that fails is run one more
 time to catch a flaky timing test. If the rerun passes, the run continues and
 `stages.tests.flaky` is `true`. `stages.tests.runs` in `state.json` records every
 run (`ok`, `reason`, `exit_code`, `log`); the output of the rerun goes to
@@ -305,6 +323,8 @@ commands, then any build log line. It prints one of three results and saves it i
   with the package's own tests.
 - A package that customizes its test step (an `override_dh_auto_test` with no
   in-tree `check`/`test` target) may need `--test-cmd CMD` for an explicit check.
+- The test proof is a heuristic. A command that deliberately prints a fake test
+  result line, such as `--test-cmd "echo PASS: ok"`, can still pass the gate.
 - PGO runs the workload on the pass-1 binaries, then rebuilds. Pass 2 adds
   `-Wno-error=coverage-mismatch` so configure test programs (`conftest`) can use
   pass-1 profile files that do not match their source; a profile mismatch is a

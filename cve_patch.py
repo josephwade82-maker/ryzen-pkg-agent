@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import html
 import io
+import ipaddress
 import json
 import re
+import socket
 import subprocess
 import tarfile
 import time
@@ -39,6 +41,14 @@ CACHE_NAME = "debian-security-tracker.json"
 MAX_CVE_PER_RUN = 10
 MAX_PATCHES_PER_SOURCE = 15
 
+# Hosts whose commit pages can become upstream patch links.
+KNOWN_UPSTREAM_HOSTS = frozenset({
+    "github.com", "gitlab.com", "gitlab.freedesktop.org", "gitlab.gnome.org",
+    "gitlab.kernel.org", "gitlab.xfce.org", "git.kernel.org",
+    "cgit.freedesktop.org", "git.savannah.gnu.org", "git.savannah.nongnu.org",
+    "sourceware.org",
+})
+
 # Link targets on CVE pages that are not patch sources.
 SKIP_LINK_PARTS = (
     "security-tracker.debian.org", "bugs.debian.org", "www.debian.org", "deb.freexian.com",
@@ -49,10 +59,60 @@ SKIP_LINK_PARTS = (
 )
 
 
-def http_get(url: str, timeout: int = 60, limit: int | None = None) -> bytes | None:
-    req = urllib.request.Request(url, headers={"User-Agent": "ryzen-pkg-agent/1.0"})
+def _ip_is_public(ip) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip.is_global
+
+
+def url_is_public(url: str) -> bool:
+    """Return True when url is http(s) and all resolved addresses are public."""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        parts.port
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https") or not host or parts.username or parts.password:
+        return False
+    host = host.lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        return _ip_is_public(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        address = info[4][0].split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            return False
+        if not _ip_is_public(ip):
+            return False
+    return True
+
+
+class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not url_is_public(newurl):
+            raise urllib.error.URLError("blocked redirect to a local or private address")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def http_get(url: str, timeout: int = 60, limit: int | None = None) -> bytes | None:
+    if not url_is_public(url):
+        return None
+    req = urllib.request.Request(url, headers={"User-Agent": "ryzen-pkg-agent/1.0"})
+    opener = urllib.request.build_opener(_PublicRedirectHandler)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
             return resp.read() if limit is None else resp.read(limit)
     except (urllib.error.URLError, OSError, ValueError):
         return None
@@ -84,15 +144,40 @@ def load_tracker(cache_dir: Path, max_age: float = 6 * 3600) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def open_cves(pkg: str, version: str, tracker: dict) -> list[dict]:
-    """CVEs that are not fixed in `version`, with the lowest newer fixed version."""
+def debian_release() -> str | None:
+    """Return the Debian release codename this host is based on, when known.
+
+    Ubuntu `/etc/debian_version` often looks like `trixie/sid`. The first
+    part is the Debian testing release and is the best match for the tracker.
+    """
+    try:
+        raw = Path("/etc/debian_version").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    name = raw.split("/", 1)[0].strip().lower()
+    return name if re.fullmatch(r"[a-z]+", name) else None
+
+
+def open_cves(pkg: str, version: str, tracker: dict, release: str | None = None) -> list[dict]:
+    """CVEs that are not fixed in `version`, with the lowest newer fixed version.
+
+    Use the tracker entry for `release` (detected from `/etc/debian_version`
+    when not given) if the CVE has one. This stops an old Debian release with
+    a lower fixed version from hiding the CVE for the current release. If the
+    tracker has no entry for that release, use all releases.
+    """
+    if release is None:
+        release = debian_release()
+    wanted = release.lower() if release else None
     out = []
     entries = tracker.get(pkg) or {}
     for cve in sorted(entries, reverse=True):
         info = entries[cve] or {}
+        releases = info.get("releases") or {}
+        selected = [releases[wanted]] if wanted and wanted in releases else list(releases.values())
         fixed = [
             rel.get("fixed_version")
-            for rel in (info.get("releases") or {}).values()
+            for rel in selected
             if rel.get("status") == "resolved" and rel.get("fixed_version") not in (None, "", "0")
         ]
         if any(dpkg_compare(version, "ge", fv) for fv in fixed):
@@ -192,18 +277,36 @@ def pick_patches(patches: list[tuple[str, str]], cve: str, known: set[str], chan
 
 
 # --- upstream commit links ---------------------------------------------------
+def upstream_host_allowed(url: str) -> bool:
+    """Return True for an HTTPS URL on a known upstream patch host."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").lower().rstrip(".")
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.scheme != "https" or parts.username or parts.password:
+        return False
+    if port not in (None, 443):
+        return False
+    return host in KNOWN_UPSTREAM_HOSTS
+
+
 def to_patch_url(url: str) -> str | None:
     """Turn a commit page URL into a patch URL, for the hosts we know."""
     url = url.split("#")[0]
-    netloc = urllib.parse.urlparse(url).netloc
+    if not upstream_host_allowed(url):
+        return None
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").lower()
     commit = re.search(r"/commit/(?:\?id=)?[0-9a-f]{7,40}(?:[&#][A-Za-z_]+=[^&#]*)*$", url)
     if commit:
         base = url.split("?")[0].rstrip("/")
-        if netloc.endswith("github.com"):
+        if host == "github.com":
             return base + ".patch"
-        if netloc.startswith("gitlab"):
+        if host.startswith("gitlab."):
             return base + ".diff"
-        if "/cgit/" in url or netloc.endswith("git.kernel.org"):
+        if "/cgit/" in parts.path or host.startswith("cgit.") or host == "git.kernel.org":
             return url.replace("/commit/", "/patch/", 1)
     if re.search(r"/commitdiff_plain/[0-9a-f]{7,40}", url):
         return url
@@ -419,10 +522,10 @@ def apply_patch_dir(pkg_dir: Path, patch_dir: Path, runner=None) -> list[tuple[s
 
 # --- main entry point --------------------------------------------------------
 def auto_patch(pkg_dir: Path, pkg: str, version: str, series: str, cache_dir: Path, say=print,
-               runner=None) -> list[dict]:
+               runner=None, release: str | None = None) -> list[dict]:
     """Fetch, check and apply official patches for each CVE that affects `version`."""
     tracker = load_tracker(cache_dir)
-    cves = open_cves(pkg, version, tracker)
+    cves = open_cves(pkg, version, tracker, release)
     say(f"{len(cves)} open CVE(s) for {pkg} {version}.")
     results: list[dict] = []
     known = tree_patch_names(pkg_dir)

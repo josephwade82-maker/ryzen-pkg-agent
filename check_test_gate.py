@@ -33,7 +33,8 @@ CFLAGS ?= -O2
 prog: prog.c
 \t$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o prog prog.c
 check: prog
-\t./prog | grep -qx ok
+\t@./prog | grep -qx ok
+\t@echo "PASS: gatecheck"
 clean:
 \trm -f prog
 """
