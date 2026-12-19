@@ -26,6 +26,7 @@ use **Ubuntu 26.04 LTS** instead. The scripts also work there (GCC 15.2, LLVM 21
 | `check_build_deps_cleanup.py` | Self-check: failed and killed Build-Depends installs are cleaned from the saved baseline by a fresh agent. |
 | `check_launchpad_fallback.py` | Self-check: cleanup restores an old package version with a real Launchpad download when APT no longer offers it. |
 | `check_chroot.py` | Self-check runner: runs the test gate, full pipeline, CVE sandbox, Build-Depends cleanup, and Launchpad fallback checks in order. |
+| `check_releases.py` | Release check runner: builds or reuses a chroot for each supported Ubuntu release and runs `check_chroot.py` on each one. |
 
 Python 3.10+ is enough. The code uses the standard library only, so there is no `pip install` step.
 
@@ -327,6 +328,19 @@ fails or the chroot is dirty:
 
 ```bash
 python3 check_chroot.py --sysroot /path/to/chroot --arch native
+```
+
+`check_releases.py` runs `check_chroot.py` on each supported Ubuntu release:
+24.04 LTS (`noble`), 26.04 LTS (`resolute`) and 26.10 (`stonking`). For each
+release it reuses `WORK_DIR/sysroot/<series>-<arch>` when the chroot exists.
+If not, it builds the chroot first. Each release uses its own check work
+directory under `WORK_DIR/runs/<series>-<arch>`. Before the runs, it removes
+chroots under `WORK_DIR/sysroot` that are not for a supported release. The
+default work directory is `/tmp/ryzen-chroot-checks`. Pass `--releases` to run
+only some releases:
+
+```bash
+python3 check_releases.py --work-dir /tmp/ryzen-chroot-checks --releases stonking --arch native
 ```
 
 The test step is a gate. After the build, the agent runs the package's own test
