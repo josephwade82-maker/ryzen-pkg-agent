@@ -1104,7 +1104,7 @@ class DebianOptimizerAgent:
             "arch": self.arch,
             "source_version": self.source_version(),
             "source_hash": source_tree_hash(self.pkg_dir),
-            "plan": self.plan,
+            "plan": {key: value for key, value in self.plan.items() if key != "notes"},
             "linker_flag": self.linker_flag,
             "build_vars": self.build_vars(),
             "pgo_workload": getattr(self.args, "pgo_workload", None),

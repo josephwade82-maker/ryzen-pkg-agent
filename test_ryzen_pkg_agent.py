@@ -783,6 +783,14 @@ class StageCacheTest(unittest.TestCase):
         (self.pkg_dir / "main.c").write_text("changed source\n", encoding="utf-8")
         self.assertNotEqual(self.agent.build_cache_key(), key2)
 
+    def test_build_cache_key_ignores_plan_notes(self):
+        self.agent.plan["notes"] = "first note from the LLM"
+        first = self.agent.build_cache_key()
+        self.agent.plan["notes"] = "new note with the same build flags"
+        self.assertEqual(self.agent.build_cache_key(), first)
+        self.agent.plan["extra_cflags"] = "-fno-plt"
+        self.assertNotEqual(self.agent.build_cache_key(), first)
+
     def test_tests_cache_roundtrip(self):
         build_key = "a" * 64
         test_key = self.agent.tests_cache_key(build_key)
