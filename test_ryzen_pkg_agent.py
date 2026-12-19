@@ -958,7 +958,7 @@ class PackagingToolsTest(unittest.TestCase):
              self.assertRaises(SystemExit):
             parse_args(["--package", "demo"])
 
-    def test_reprepro_publishes_debs_and_skips_when_missing(self):
+    def test_reprepro_publishes_debs(self):
         deb = self.pkg_work / "demo_1.0_amd64.deb"
         deb.write_bytes(b"debdata")
         self.agent.args.repo_dir = str(self.root / "repo")
