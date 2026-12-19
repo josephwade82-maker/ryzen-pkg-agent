@@ -118,6 +118,8 @@ def check_sampler_case(agent: DebianOptimizerAgent, bin_dir: Path, extract: Path
     require(stage.get("ok") is True, f"sampler stage failed: {stage}")
     require(stage.get("tool") == "sampler",
             f"expected EECS-NTNU pperf sampler, got {stage.get('tool')!r}")
+    require(stage.get("requested") == "auto", f"sampler request is wrong: {stage}")
+    require(stage.get("reason"), f"sampler reason is missing: {stage}")
     require(stage.get("fallback") is False, f"sampler marked as fallback: {stage}")
     sampler_data = json.loads((bin_dir / "sampler-args.json").read_text(encoding="utf-8"))
     argv = sampler_data["argv"]
@@ -142,6 +144,9 @@ def check_perf_fallback_case(agent: DebianOptimizerAgent, bin_dir: Path, extract
     require(stage.get("ok") is True, f"perf fallback failed: {stage}")
     require(stage.get("tool") == "perf",
             f"expected Linux perf fallback, got {stage.get('tool')!r}")
+    require(stage.get("requested") == "auto", f"perf fallback request is wrong: {stage}")
+    require("sampler is not installed" in stage.get("reason", ""),
+            f"perf fallback reason is missing: {stage}")
     require(stage.get("fallback") is True, f"perf fallback is not marked: {stage}")
     perf_data = json.loads((bin_dir / "perf-args.json").read_text(encoding="utf-8"))
     argv = perf_data["argv"]

@@ -100,6 +100,7 @@ package, and download changes that offline CI cannot see.
 | `--cache-keep N` | `3` | Keep at most `N` newest build cache entries per package. Older keys are removed after a new build cache save. |
 | `--builder` | `auto` | Build command: `auto` uses `sbuild` for host builds when it is installed, `sbuild` forces it, `dpkg` uses `dpkg-buildpackage`. |
 | `--repo-dir DIR` | `WORK_DIR/repo` | Local APT repository directory for `reprepro`. |
+| `--profile-tool` | `auto` | Profile tool: `auto` uses EECS-NTNU pperf (`sampler`) then Linux `perf` fallback; `sampler` or `perf` forces one; `off` skips profiling. |
 | `--sandbox` | `chroot` | `chroot` builds in a clean chroot; `host` builds on the host (not clean). `RYZEN_SANDBOX` sets the default. |
 | `--sysroot DIR` | `WORK_DIR/sysroot/<release>-<arch>` | Clean chroot directory. Reused when it exists. |
 | `--mirror URL` | `http://archive.ubuntu.com/ubuntu` | Ubuntu mirror for the clean chroot and the temporary source list. |
@@ -249,8 +250,11 @@ The agent uses these packaging and profiling tools when they are available:
   This fallback is clearly named in `state.json` and `provenance.json` as
   `tool: perf` with `fallback: true`. Install `linux-tools-generic` (Ubuntu)
   or `linux-perf` (Debian) to enable it. If neither `sampler` nor `perf` is
-  installed, the profile stage is skipped. The profile and repository results
-  are recorded in `state.json` and `provenance.json`.
+  installed, the profile stage is skipped. `--profile-tool auto|sampler|perf|off`
+  selects the profile tool; an explicit `sampler` choice does not fall back to
+  `perf`. The profile stage records `requested`, `tool`, `fallback`, and
+  `reason` in `state.json` and `provenance.json`. The profile and repository
+  results are recorded in `state.json` and `provenance.json`.
 
 ## What the agent changes
 

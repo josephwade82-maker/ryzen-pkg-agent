@@ -122,7 +122,7 @@ def format_review(deb: Path, manifest: dict, metadata: dict[str, str],
     profile = manifest.get("performance_profile")
     if isinstance(profile, dict):
         lines.append("Performance profile:")
-        for key in ("available", "tool", "fallback", "ok", "skipped", "log", "data"):
+        for key in ("available", "requested", "tool", "fallback", "reason", "ok", "skipped", "log", "data"):
             if profile.get(key) not in (None, ""):
                 lines.append(f"  {key}: {profile[key]}")
     repo = manifest.get("repository")

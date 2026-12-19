@@ -2644,13 +2644,41 @@ Reply with the diff only."""
         if (not cmd or self.extract_dir is None or not isinstance(bench, dict)
                 or bench.get("error") or not bench.get("verdict")):
             return
-        sampler = shutil.which("sampler")
-        perf = None if sampler else shutil.which("perf")
-        print("[profile] Profiling the tuned benchmark command...")
-        if not sampler and not perf:
-            print("      pperf (sampler) and perf are not installed. Skipping the profile.")
+        choice = getattr(self.args, "profile_tool", "auto")
+        if choice == "off":
+            print("[profile] Profile skipped: --profile-tool off.")
             self.state["stages"]["pperf"] = {
-                "available": False, "skipped": "sampler and perf not installed",
+                "available": False, "requested": "off", "tool": None,
+                "fallback": False, "skipped": "profile tool is off",
+                "reason": "disabled by --profile-tool off",
+            }
+            return
+        print("[profile] Profiling the tuned benchmark command...")
+        sampler = shutil.which("sampler") if choice in ("auto", "sampler") else None
+        perf = None
+        if choice == "perf" or (choice == "auto" and not sampler):
+            perf = shutil.which("perf")
+        if sampler:
+            tool, exe, fallback = "sampler", sampler, False
+            reason = "requested sampler is installed" if choice == "sampler" else "sampler is installed"
+        elif perf:
+            tool, exe = "perf", perf
+            if choice == "perf":
+                fallback, reason = False, "requested perf is installed"
+            else:
+                fallback = True
+                reason = "sampler is not installed; using Linux perf fallback"
+        else:
+            if choice == "sampler":
+                skipped, reason = "sampler not installed", "sampler is not installed"
+            elif choice == "perf":
+                skipped, reason = "perf not installed", "perf is not installed"
+            else:
+                skipped, reason = "sampler and perf not installed", "sampler and perf are not installed"
+            print(f"      {reason}. Skipping the profile.")
+            self.state["stages"]["pperf"] = {
+                "available": False, "requested": choice, "tool": None,
+                "fallback": False, "skipped": skipped, "reason": reason,
             }
             return
         try:
@@ -2666,26 +2694,21 @@ Reply with the diff only."""
             "PATH", self.system_path()
         )
         profile = None
-        if sampler:
-            tool = "sampler"
-            fallback = False
-            exe = sampler
+        if tool == "sampler":
             log = self.pkg_work / "pperf.log"
             profile = self.pkg_work / "pperf.data"
-            cmd_args = [sampler, "-o", str(profile), "--", *tokens]
+            cmd_args = [exe, "-o", str(profile), "--", *tokens]
         else:
-            tool = "perf"
-            fallback = True
-            exe = perf
             log = self.pkg_work / "perf.log"
             cmd_args = [
-                perf, "stat", "-e", "cycles,instructions,branches,branch-misses",
+                exe, "stat", "-e", "cycles,instructions,branches,branch-misses",
                 "--", *tokens,
             ]
         rc, out, err = run(cmd_args, cwd=self.pkg_work, env=env)
         self.write_redacted_text(log, out + "\n" + err)
         stage = {
-            "available": True, "tool": tool, "fallback": fallback,
+            "available": True, "requested": choice, "tool": tool,
+            "fallback": fallback, "reason": reason,
             "executable": exe, "command": cmd,
             "ok": rc == 0, "exit_code": rc, "log": str(log),
         }
@@ -3065,6 +3088,11 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="local APT repository directory for reprepro (default: <work-dir>/repo)",
     )
     parser.add_argument(
+        "--profile-tool", choices=["auto", "sampler", "perf", "off"],
+        default=os.environ.get("RYZEN_PROFILE_TOOL", "auto"),
+        help="profile tool: auto uses sampler then Linux perf fallback; sampler or perf forces one; off skips",
+    )
+    parser.add_argument(
         "--sandbox", choices=["chroot", "host"], default=os.environ.get("RYZEN_SANDBOX", "chroot"),
         help="build in a clean chroot (default) or on the host (host libraries can leak)",
     )
@@ -3080,6 +3108,8 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error("--cache-keep must be 1 or more")
     if args.builder not in ("auto", "dpkg", "sbuild"):
         parser.error("RYZEN_BUILDER must be auto, dpkg, or sbuild")
+    if args.profile_tool not in ("auto", "sampler", "perf", "off"):
+        parser.error("RYZEN_PROFILE_TOOL must be auto, sampler, perf, or off")
     return args
 
 

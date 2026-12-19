@@ -926,6 +926,7 @@ class StageCacheTest(unittest.TestCase):
         self.assertTrue((self.pkg_work / "bench.json").is_file())
 
 
+
 class PackagingToolsTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1087,8 +1088,10 @@ class PackagingToolsTest(unittest.TestCase):
         self.assertTrue(env["PATH"].startswith(str(extract / "usr" / "bin")))
         stage = self.agent.state["stages"]["pperf"]
         self.assertTrue(stage["ok"])
+        self.assertEqual(stage["requested"], "auto")
         self.assertEqual(stage["tool"], "sampler")
         self.assertIs(stage["fallback"], False)
+        self.assertIn("sampler", stage["reason"])
         self.assertEqual(stage["data"], str(profile))
         self.assertEqual(Path(stage["log"]), self.pkg_work / "pperf.log")
         self.assertTrue(Path(stage["log"]).is_file())
@@ -1106,8 +1109,10 @@ class PackagingToolsTest(unittest.TestCase):
             str(extract / "usr" / "bin")))
         stage = self.agent.state["stages"]["pperf"]
         self.assertTrue(stage["ok"])
+        self.assertEqual(stage["requested"], "auto")
         self.assertEqual(stage["tool"], "perf")
         self.assertIs(stage["fallback"], True)
+        self.assertIn("sampler is not installed", stage["reason"])
         self.assertNotIn("data", stage)
         self.assertEqual(Path(stage["log"]), self.pkg_work / "perf.log")
         self.assertTrue(Path(stage["log"]).is_file())
@@ -1119,8 +1124,58 @@ class PackagingToolsTest(unittest.TestCase):
              mock.patch.object(ryzen_pkg_agent, "run") as run_mock:
             self.agent.run_pperf()
         run_mock.assert_not_called()
-        self.assertEqual(self.agent.state["stages"]["pperf"].get("skipped"),
-                         "sampler and perf not installed")
+        stage = self.agent.state["stages"]["pperf"]
+        self.assertEqual(stage.get("skipped"), "sampler and perf not installed")
+        self.assertEqual(stage.get("requested"), "auto")
+        self.assertIsNone(stage.get("tool"))
+        self.assertIn("not installed", stage.get("reason", ""))
+
+    def test_profile_tool_choices_and_off(self):
+        self.prepare_pperf("demo --version")
+        self.agent.args.profile_tool = "off"
+        with mock.patch.object(ryzen_pkg_agent.shutil, "which") as which, \
+             mock.patch.object(ryzen_pkg_agent, "run") as run_mock:
+            self.agent.run_pperf()
+        which.assert_not_called()
+        run_mock.assert_not_called()
+        stage = self.agent.state["stages"]["pperf"]
+        self.assertEqual(stage["requested"], "off")
+        self.assertIsNone(stage["tool"])
+        self.assertIs(stage["fallback"], False)
+        self.assertEqual(stage["skipped"], "profile tool is off")
+        self.assertIn("off", stage["reason"])
+
+        self.agent.args.profile_tool = "sampler"
+        with mock.patch.object(ryzen_pkg_agent.shutil, "which",
+                               side_effect=lambda name: "/usr/bin/perf" if name == "perf" else None), \
+             mock.patch.object(ryzen_pkg_agent, "run") as run_mock:
+            self.agent.run_pperf()
+        run_mock.assert_not_called()
+        stage = self.agent.state["stages"]["pperf"]
+        self.assertEqual(stage["requested"], "sampler")
+        self.assertIsNone(stage["tool"])
+        self.assertEqual(stage["skipped"], "sampler not installed")
+        self.assertIn("sampler is not installed", stage["reason"])
+
+        self.agent.args.profile_tool = "perf"
+        with mock.patch.object(ryzen_pkg_agent.shutil, "which",
+                               side_effect=lambda name: "/usr/bin/sampler" if name == "sampler" else "/usr/bin/perf" if name == "perf" else None), \
+             mock.patch.object(ryzen_pkg_agent, "run", return_value=(0, "cycles 1", "")) as run_mock:
+            self.agent.run_pperf()
+        cmd = run_mock.call_args.args[0]
+        self.assertEqual(cmd[:2], ["/usr/bin/perf", "stat"])
+        stage = self.agent.state["stages"]["pperf"]
+        self.assertEqual(stage["requested"], "perf")
+        self.assertEqual(stage["tool"], "perf")
+        self.assertIs(stage["fallback"], False)
+        self.assertIn("requested perf", stage["reason"])
+
+    def test_profile_tool_option_and_env(self):
+        self.assertEqual(parse_args(["--package", "demo", "--profile-tool", "off"]).profile_tool, "off")
+        with mock.patch.dict(os.environ, {"RYZEN_PROFILE_TOOL": "bogus"}), \
+             contextlib.redirect_stderr(io.StringIO()), \
+             self.assertRaises(SystemExit):
+            parse_args(["--package", "demo"])
 
 
 class BenchmarkOptionsTest(unittest.TestCase):
