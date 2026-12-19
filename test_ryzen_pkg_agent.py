@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import check_launchpad_fallback as lp
 import cve_patch
 from ryzen_pkg_agent import (
     ChrootLock, CleanChroot, DebianOptimizerAgent, compare_timings, launchpad_deb_url_allowed,
@@ -510,6 +511,59 @@ class ChrootJournalTest(unittest.TestCase):
         )
         self.assertFalse(self.journal.exists())
         self.assertFalse((self.root / ".ryzen-build-deps-debs").exists())
+
+
+class LaunchpadFallbackCheckTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_check_deb_accepts_all_architecture(self):
+        path = self.root / "hello_1.0_all.deb"
+        path.write_bytes(b"deb")
+        fields = "Package: hello\nVersion: 1.0\nArchitecture: all\n"
+        with mock.patch.object(lp, "run", return_value=(0, fields, "")):
+            self.assertEqual(lp.check_deb(path, "hello", "1.0", "amd64"), (3, "all"))
+
+    def test_check_deb_rejects_wrong_name(self):
+        path = self.root / "hello_1.0_amd64.deb"
+        path.write_bytes(b"deb")
+        fields = "Package: hello\nVersion: 1.0\nArchitecture: all\n"
+        with mock.patch.object(lp, "run", return_value=(0, fields, "")):
+            with self.assertRaises(lp.CheckFailure):
+                lp.check_deb(path, "hello", "1.0", "amd64")
+
+    def test_choose_candidate_skips_upgrades_that_change_other_packages(self):
+        class Chroot:
+            use_preload = False
+
+            def available_versions(self, names):
+                return {"drops": {"2.0"}, "extra": {"2.0"}, "good": {"2.0"}, "same": {"1.0"}}
+
+            def apt(self, *args):
+                return ["apt-get", *args]
+
+            def run(self, cmd, **kwargs):
+                if cmd[-1] == "drops=2.0":
+                    return 0, (
+                        "Inst drops [1.0] (2.0 Ubuntu:test [amd64])\n"
+                        "Remv other [1.0]\n"
+                    ), ""
+                if cmd[-1] == "extra=2.0":
+                    return 0, (
+                        "Inst extra [1.0] (2.0 Ubuntu:test [amd64])\n"
+                        "Inst dep [1.0] (1.0 Ubuntu:test [amd64])\n"
+                    ), ""
+                if cmd[-1] == "good=2.0":
+                    return 0, "Inst good [1.0] (2.0 Ubuntu:test [amd64])\n", ""
+                return 1, "", "unexpected simulation"
+
+        baseline = {"drops": "1.0", "extra": "1.0", "good": "1.0", "same": "1.0"}
+        agent = mock.Mock(chroot=Chroot())
+        with mock.patch.object(lp, "run", return_value=(0, "", "")):
+            candidate = lp.choose_candidate(agent, baseline)
+        self.assertEqual(candidate, ("good", "1.0", "2.0", {"2.0"}))
 
 
 class DownloadOldDebTest(unittest.TestCase):

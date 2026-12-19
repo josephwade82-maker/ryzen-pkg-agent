@@ -259,12 +259,12 @@ python3 check_build_deps_cleanup.py --sysroot /path/to/chroot
 
 `check_launchpad_fallback.py` is a chroot-backed self-check for the real
 Launchpad download fallback. It finds a package in the chroot whose installed
-version is no longer in the APT repositories, upgrades it to an APT version,
-and writes a Build-Depends journal that marks the old version as changed with
-no saved backup. Cleanup must fail the APT restore, download the old `.deb` from
-Launchpad, check its package data, install it, and remove the journal and backup
-folder. The check changes the chroot while it runs and needs network access to
-Launchpad. Run it on a host with a prepared chroot:
+version is no longer in the APT repositories, writes a Build-Depends journal
+that marks the old version as changed with no saved backup, and then upgrades
+the package to an APT version. Cleanup must fail the APT restore, download the
+old `.deb` from Launchpad, check its package data, install it, and remove the
+journal and backup folder. The check changes the chroot while it runs and needs
+network access to Launchpad. Run it on a host with a prepared chroot:
 
 ```bash
 python3 check_launchpad_fallback.py --sysroot /path/to/chroot

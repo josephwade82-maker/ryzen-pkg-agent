@@ -2,9 +2,9 @@
 """Check that cleanup restores a package with the real Launchpad fallback.
 
 The check finds a package in the clean chroot whose installed version is no
-longer in the APT repositories. It upgrades that package to an APT version,
-then writes a Build-Depends journal with the old version marked as changed and
-no saved backup. Cleanup must fail the APT restore, download the old .deb from
+longer in the APT repositories. It writes a Build-Depends journal with the old
+version marked as changed and no saved backup, then upgrades that package to an
+APT version. Cleanup must fail the APT restore, download the old .deb from
 Launchpad, check its package data, install it, and remove the journal and
 backup folder.
 
@@ -83,8 +83,6 @@ def choose_candidate(agent: DebianOptimizerAgent,
 
 
 def check_deb(path: Path, name: str, old: str, arch: str) -> tuple[int, str]:
-    require(path.name == f"{name}_{old.split(':', 1)[-1]}_{arch}.deb",
-            f"downloaded file has an unexpected name: {path.name}")
     size = path.stat().st_size
     rc, out, err = run(["dpkg-deb", "-f", str(path), "Package", "Version", "Architecture"])
     require(rc == 0, f"dpkg-deb could not read the downloaded file: {err or out}")
@@ -97,9 +95,13 @@ def check_deb(path: Path, name: str, old: str, arch: str) -> tuple[int, str]:
             f"downloaded file Package is {fields.get('Package')!r}, not {name!r}")
     require(fields.get("Version") == old,
             f"downloaded file Version is {fields.get('Version')!r}, not {old!r}")
-    require(fields.get("Architecture") in (arch, "all"),
-            f"downloaded file Architecture is {fields.get('Architecture')!r}")
-    return size, fields["Architecture"]
+    actual = fields.get("Architecture")
+    require(actual in (arch, "all"),
+            f"downloaded file Architecture is {actual!r}, not {arch!r} or 'all'")
+    expected = f"{name}_{old.split(':', 1)[-1]}_{actual}.deb"
+    require(path.name == expected,
+            f"downloaded file has an unexpected name: {path.name} (expected {expected})")
+    return size, actual
 
 
 def rescue_cleanup(work: Path, sysroot: str | None) -> None:
@@ -146,6 +148,12 @@ def main() -> int:
             print(f"candidate: {name} {old} (installed version not in APT; "
                   f"APT offers {', '.join(sorted(offered))})")
 
+            # Save the journal first, so cleanup can also undo a failed upgrade.
+            agent.write_chroot_journal({
+                "baseline": baseline, "added": [], "changed": {name: old}, "backups": {},
+            })
+            print(f"journal: baseline saved; {name} marked changed; no saved backup")
+
             rc, out, err = chroot.run(
                 chroot.apt("install", "-y", "--no-install-recommends", f"{name}={new}"),
                 preload=chroot.use_preload,
@@ -156,27 +164,24 @@ def main() -> int:
                     f"simulated upgrade did not install {name}={new}")
             print(f"simulated Build-Depends upgrade: {name} {old} -> {new}")
 
-            agent.write_chroot_journal({
-                "baseline": baseline, "added": [], "changed": {name: old}, "backups": {},
-            })
-            print(f"journal: baseline saved; {name} marked changed; no saved backup")
-
             real_download = chroot.download_old_deb
             downloads = []
 
             def record_download(pkg, version, dest_dir):
                 path = real_download(pkg, version, dest_dir)
-                info = {"package": pkg, "version": version, "path": path, "error": None}
-                if path is not None:
-                    try:
-                        info["in_backup_dir"] = path.parent.resolve() == backup_dir.resolve()
-                        info["parts"] = [p.name for p in path.parent.iterdir()
-                                         if p.name.endswith(".part")]
-                        info["name"] = path.name
-                        info["size"], info["arch"] = check_deb(path, pkg, version, chroot.arch)
-                    except Exception as exc:
-                        info["error"] = str(exc)
+                info = {"package": pkg, "version": version, "path": path}
                 downloads.append(info)
+                if path is None:
+                    return path
+                try:
+                    info["in_backup_dir"] = path.parent.resolve() == backup_dir.resolve()
+                    info["parts"] = [p.name for p in path.parent.iterdir()
+                                     if p.name.endswith(".part")]
+                    info["name"] = path.name
+                    info["size"], info["arch"] = check_deb(path, pkg, version, chroot.arch)
+                except Exception as exc:
+                    # Stop cleanup before it installs a file that failed validation.
+                    raise CheckFailure(f"downloaded file failed validation: {exc}") from exc
                 return path
 
             chroot.download_old_deb = record_download
@@ -186,7 +191,7 @@ def main() -> int:
             log = buf.getvalue()
             for line in log.splitlines():
                 print("  " + line)
-            require(ok, "cleanup returned False instead of restoring the package")
+            require(ok, "cleanup returned False instead of restoring the package (see cleanup log above)")
             require("fetching from Launchpad" in log,
                     "cleanup did not use the Launchpad fallback; APT restored the old version")
             require(len(downloads) == 1
@@ -195,7 +200,6 @@ def main() -> int:
                     f"{[(d['package'], d['version']) for d in downloads]}")
             info = downloads[0]
             require(info["path"] is not None, f"Launchpad did not return {name}={old}")
-            require(info["error"] is None, str(info["error"]))
             require(info["in_backup_dir"],
                     f"downloaded file is not in the chroot backup folder: {info['path']}")
             require(not info["parts"],
