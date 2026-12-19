@@ -9,6 +9,8 @@ they use the same clean chroot. The Launchpad check needs network access.
 Before and after each check, this script looks for a Build-Depends journal
 (`.ryzen-build-deps.json`) or backup folder (`.ryzen-build-deps-debs`) in the
 chroot. A chroot with either one is dirty. The script reports it and fails.
+When --sysroot is not given, the script finds chroots under the work directory,
+including chroots in per-check subdirectories.
 
 Usage: python3 check_chroot.py [--work-dir DIR] [--sysroot DIR] [--arch native]
 """
@@ -16,6 +18,7 @@ Usage: python3 check_chroot.py [--work-dir DIR] [--sysroot DIR] [--arch native]
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import tempfile
@@ -36,10 +39,23 @@ BACKUP_DIR = ".ryzen-build-deps-debs"
 def chroot_roots(work: Path, sysroot: str | None) -> list[Path]:
     if sysroot:
         return [Path(sysroot).resolve()]
-    base = work / "sysroot"
-    if not base.is_dir():
+    if not work.is_dir():
         return []
-    return sorted(path for path in base.iterdir() if path.is_dir())
+    found = []
+    for dirpath, dirnames, _ in os.walk(work):
+        current = Path(dirpath)
+        if (current / ".ryzen-chroot").exists():
+            found.append(current)
+            dirnames[:] = []
+        elif current.name == "sysroot":
+            # Keep a sysroot child even when it has no marker file.
+            for path in current.iterdir():
+                if path.is_dir() and any(
+                    (path / name).exists() for name in (".ryzen-chroot", JOURNAL, BACKUP_DIR)
+                ):
+                    found.append(path)
+            dirnames[:] = []
+    return sorted(found)
 
 
 def dirty_entries(roots: list[Path]) -> list[Path]:
