@@ -107,7 +107,8 @@ silently using a host library, and the `.deb` cannot link to host-only files.
    longer in the APT repositories. Without a saved `.deb` file (for example,
    when a backup failed or a journal comes from an older run), cleanup first
    tries APT. If APT no longer offers the old version, cleanup downloads it
-   from the Ubuntu Launchpad archive and checks the package name and version.
+   over HTTPS from the Ubuntu Launchpad archive, allows only Launchpad hosts,
+   and checks the package name, version and architecture.
    If that download also fails, cleanup prints an error and keeps the journal
    for the next run. The next run then stops at
    the start instead of building in the dirty chroot. Before cleanup changes

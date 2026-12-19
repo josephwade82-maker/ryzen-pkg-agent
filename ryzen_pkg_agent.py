@@ -315,6 +315,26 @@ class LLM:
             raise RuntimeError(f"LLM HTTP {exc.code}: {detail}") from exc
 
 
+LAUNCHPAD_DEB_HOSTS = frozenset({"launchpad.net", "launchpadlibrarian.net"})
+
+
+def launchpad_deb_url_allowed(url: str) -> bool:
+    """Allow only HTTPS Launchpad file URLs that resolve to public addresses."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.scheme != "https" or not host or parts.username or parts.password:
+        return False
+    if port not in (None, 443):
+        return False
+    if host.lower().rstrip(".") not in LAUNCHPAD_DEB_HOSTS:
+        return False
+    return cve_patch.url_is_public(url)
+
+
 class ChrootLock:
     """Exclusive flock for one chroot sysroot, shared by all processes."""
 
@@ -646,26 +666,37 @@ class CleanChroot:
         clean = version.split(":", 1)[-1]
         for arch in dict.fromkeys((self.arch, "all")):
             fname = f"{name}_{clean}_{arch}.deb"
-            quoted = urllib.parse.quote(fname, safe="+~.-_")
-            url = "https://launchpad.net/ubuntu/+archive/primary/+files/" + quoted
-            data = cve_patch.http_get(url, timeout=60, limit=200_000_000)
+            url = "https://launchpad.net/ubuntu/+archive/primary/+files/" + urllib.parse.quote(
+                fname, safe="+~.-_"
+            )
+            data = cve_patch.http_get(
+                url, timeout=60, limit=200_000_000, check=launchpad_deb_url_allowed
+            )
             if data is None:
                 continue
             dest_dir.mkdir(parents=True, exist_ok=True)
             tmp = dest_dir / (fname + ".part")
-            tmp.write_bytes(data)
-            rc, out, _ = run(["dpkg-deb", "-f", str(tmp), "Package", "Version"])
-            fields = {}
-            if rc == 0:
-                for line in out.splitlines():
-                    if ":" in line:
-                        key, value = line.split(":", 1)
-                        fields[key.strip()] = value.strip()
-            if fields.get("Package") == name and fields.get("Version") == version:
-                dest = dest_dir / fname
-                tmp.replace(dest)
-                return dest
-            tmp.unlink(missing_ok=True)
+            try:
+                tmp.write_bytes(data)
+                rc, out, _ = run(["dpkg-deb", "-f", str(tmp), "Package", "Version", "Architecture"])
+                fields = {}
+                if rc == 0:
+                    for line in out.splitlines():
+                        if ":" in line:
+                            key, value = line.split(":", 1)
+                            fields[key.strip()] = value.strip()
+                valid = (
+                    fields.get("Package") == name
+                    and fields.get("Version") == version
+                    and fields.get("Architecture") in (arch, "all")
+                )
+                if valid:
+                    dest = dest_dir / fname
+                    tmp.replace(dest)
+                    return dest
+                print(f"      Ignoring downloaded file with wrong package data: {fname}")
+            finally:
+                tmp.unlink(missing_ok=True)
         return None
 
     def restore_packages(self, versions: dict[str, str], backups: dict[str, Path] | None = None) -> None:
@@ -674,7 +705,12 @@ class CleanChroot:
         for name, version in sorted(versions.items()):
             deb = backups.get(name)
             if deb is not None:
-                inside = "/" + deb.resolve().relative_to(self.root.resolve()).as_posix()
+                try:
+                    inside = "/" + deb.resolve().relative_to(self.root.resolve()).as_posix()
+                except ValueError as exc:
+                    raise RuntimeError(
+                        f"Saved backup for {name} is outside the chroot: {deb}"
+                    ) from exc
                 specs.append(inside)
             else:
                 specs.append(f"{name}={version}")
@@ -870,16 +906,27 @@ class DebianOptimizerAgent:
         if not missing:
             return False
         print(f"      APT could not restore the old version; fetching from Launchpad: {' '.join(missing)}")
+        failed = []
         fetched = False
         for name in missing:
-            deb = self.chroot.download_old_deb(name, changed[name], dir_path)
-            if deb is not None:
-                backups[name] = deb
-                data.setdefault("backups", {})[name] = deb.name
-                fetched = True
+            try:
+                deb = self.chroot.download_old_deb(name, changed[name], dir_path)
+            except OSError as exc:
+                failed.append(f"{name}={changed[name]} ({exc})")
+                continue
+            if deb is None:
+                failed.append(f"{name}={changed[name]}")
+                continue
+            backups[name] = deb
+            data.setdefault("backups", {})[name] = deb.name
+            fetched = True
         if fetched:
             self.write_chroot_journal(data)
-        return fetched
+        if failed:
+            raise RuntimeError(
+                "Could not download old package versions from Launchpad: " + ", ".join(failed)
+            )
+        return True
 
     def cleanup_chroot_packages(self) -> bool:
         """Remove Build-Depends installed by this or an interrupted run.
@@ -900,8 +947,8 @@ class DebianOptimizerAgent:
             if dir_path is not None and dir_path.exists():
                 shutil.rmtree(dir_path, ignore_errors=True)
             return True
-        data = json.loads(path.read_text(encoding="utf-8"))
         try:
+            data = json.loads(path.read_text(encoding="utf-8"))
             # A killed apt/dpkg run can leave packages unpacked but not configured.
             self.chroot.repair_dpkg()
             added = set(data.get("added", []))
@@ -916,10 +963,21 @@ class DebianOptimizerAgent:
                     if version and current.get(name) != version:
                         changed.setdefault(name, version)
             backups = {}
-            for name, fname in (data.get("backups") or {}).items():
-                deb = dir_path / fname if dir_path is not None else None
-                if deb is not None and deb.is_file():
-                    backups[name] = deb
+            backup_map = data.get("backups") or {}
+            if not isinstance(backup_map, dict):
+                raise ValueError("journal backups is not an object")
+            if dir_path is not None:
+                backup_root = dir_path.resolve()
+                for name, fname in backup_map.items():
+                    if not isinstance(fname, str) or Path(fname).name != fname:
+                        print(f"      Ignoring bad backup file name in journal: {fname!r}")
+                        continue
+                    deb = dir_path / fname
+                    try:
+                        if deb.is_file() and deb.resolve().parent == backup_root:
+                            backups[name] = deb
+                    except OSError:
+                        continue
             added_list = sorted(added)
             if added_list:
                 print(f"      Removing Build-Depends from the chroot: {' '.join(added_list)}")
@@ -932,7 +990,7 @@ class DebianOptimizerAgent:
                     if not self.download_missing_chroot_packages(changed, backups, dir_path, data):
                         raise
                     self.chroot.restore_packages(changed, backups)
-        except RuntimeError as exc:
+        except (RuntimeError, OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             print(f"      Could not clean the chroot: {exc}")
             return False
         path.unlink(missing_ok=True)

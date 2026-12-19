@@ -7,10 +7,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import cve_patch
 from ryzen_pkg_agent import (
-    ChrootLock, DebianOptimizerAgent, compare_timings, parse_apt_changes, parse_dep_specs,
-    sanitize_flags,
+    ChrootLock, CleanChroot, DebianOptimizerAgent, compare_timings, launchpad_deb_url_allowed,
+    parse_apt_changes, parse_dep_specs, sanitize_flags,
 )
 
 
@@ -201,6 +203,7 @@ class FakeChroot:
         self.fail = ""
         self.versions = {}
         self.changes = []
+        self.fail_download_names = set()
         self.use_preload = False
 
     def exists(self):
@@ -247,7 +250,7 @@ class FakeChroot:
         self.removed.append(list(names))
 
     def download_old_deb(self, name, version, dest_dir):
-        if self.fail in ("download", "restore_and_download"):
+        if self.fail in ("download", "restore_and_download") or name in self.fail_download_names:
             return None
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest = dest_dir / f"{name}_{version.split(':')[-1]}_amd64.deb"
@@ -382,8 +385,51 @@ class ChrootJournalTest(unittest.TestCase):
         self.agent.save_chroot_baseline()
         self.chroot.versions = {"libc6": "2.40"}
         self.chroot.fail = "restore_and_download"
-        with contextlib.redirect_stdout(io.StringIO()):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
             self.assertFalse(self.agent.cleanup_chroot_packages())
+        self.assertTrue(self.journal.exists())
+        self.assertIn("Could not download old package versions", out.getvalue())
+
+    def test_cleanup_keeps_journal_after_partial_download_and_saves_backups(self):
+        self.chroot.versions = {"libc6": "2.39", "zlib1g": "1.3"}
+        self.agent.save_chroot_baseline()
+        self.chroot.versions = {"libc6": "2.40", "zlib1g": "1.4"}
+        self.chroot.fail = "restore_once"
+        self.chroot.fail_download_names = {"zlib1g"}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertFalse(self.agent.cleanup_chroot_packages())
+        self.assertTrue(self.journal.exists())
+        data = json.loads(self.journal.read_text(encoding="utf-8"))
+        self.assertEqual(data["backups"], {"libc6": "libc6_2.39_amd64.deb"})
+        self.assertIn("zlib1g=1.3", out.getvalue())
+
+    def test_cleanup_ignores_backup_name_outside_backup_dir(self):
+        self.chroot.versions = {"libc6": "2.39"}
+        self.agent.save_chroot_baseline()
+        backup_dir = self.root / ".ryzen-build-deps-debs"
+        backup_dir.mkdir()
+        outside = self.root / "outside.deb"
+        outside.write_bytes(b"deb")
+        data = json.loads(self.journal.read_text(encoding="utf-8"))
+        data["backups"] = {"libc6": "../outside.deb"}
+        self.journal.write_text(json.dumps(data), encoding="utf-8")
+        self.chroot.versions = {"libc6": "2.40"}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(self.agent.cleanup_chroot_packages())
+        self.assertIn("Ignoring bad backup file name", out.getvalue())
+        self.assertEqual(self.chroot.restored_backups, [{}])
+        self.assertFalse(self.journal.exists())
+        self.assertFalse(backup_dir.exists())
+
+    def test_cleanup_keeps_corrupt_journal_and_reports_error(self):
+        self.journal.write_text("{bad", encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertFalse(self.agent.cleanup_chroot_packages())
+        self.assertIn("Could not clean the chroot", out.getvalue())
         self.assertTrue(self.journal.exists())
 
     def test_install_build_deps_saves_baseline_before_install_fails(self):
@@ -442,6 +488,62 @@ class ChrootJournalTest(unittest.TestCase):
         )
         self.assertFalse(self.journal.exists())
         self.assertFalse((self.root / ".ryzen-build-deps-debs").exists())
+
+
+class DownloadOldDebTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.chroot = CleanChroot(self.root / "sysroot", "noble", "http://archive.ubuntu.com/ubuntu", "amd64", self.root / "state")
+        self.dest = self.root / ".ryzen-build-deps-debs"
+
+    def test_download_verifies_metadata_and_url_rules(self):
+        metadata = "Package: zlib1g\nVersion: 1:1.3\nArchitecture: amd64\n"
+        with mock.patch.object(cve_patch, "http_get", return_value=b"deb") as get, \
+             mock.patch.object(cve_patch, "url_is_public", return_value=True), \
+             mock.patch("ryzen_pkg_agent.run", return_value=(0, metadata, "")) as dpkg:
+            path = self.chroot.download_old_deb("zlib1g", "1:1.3", self.dest)
+        self.assertEqual(path, self.dest / "zlib1g_1.3_amd64.deb")
+        self.assertEqual(path.read_bytes(), b"deb")
+        self.assertFalse((self.dest / "zlib1g_1.3_amd64.deb.part").exists())
+        args, kwargs = get.call_args
+        self.assertEqual(
+            args[0], "https://launchpad.net/ubuntu/+archive/primary/+files/zlib1g_1.3_amd64.deb"
+        )
+        self.assertIs(kwargs["check"], launchpad_deb_url_allowed)
+        self.assertIn("Architecture", dpkg.call_args.args[0])
+
+    def test_download_url_rules_require_https_launchpad(self):
+        with mock.patch.object(cve_patch, "url_is_public", return_value=True):
+            self.assertTrue(launchpad_deb_url_allowed(
+                "https://launchpad.net/ubuntu/+archive/primary/+files/x_1_amd64.deb"
+            ))
+            self.assertTrue(launchpad_deb_url_allowed("https://launchpadlibrarian.net/1/x.deb"))
+            self.assertFalse(launchpad_deb_url_allowed("http://launchpad.net/x.deb"))
+            self.assertFalse(launchpad_deb_url_allowed("https://example.com/x.deb"))
+            self.assertFalse(launchpad_deb_url_allowed("https://launchpad.net:8443/x.deb"))
+            self.assertFalse(launchpad_deb_url_allowed("https://user@launchpad.net/x.deb"))
+
+    def test_download_rejects_wrong_metadata_and_tries_all_arch(self):
+        wrong = "Package: zlib1g\nVersion: 9.9\nArchitecture: amd64\n"
+        right = "Package: zlib1g\nVersion: 1:1.3\nArchitecture: all\n"
+        with mock.patch.object(cve_patch, "http_get", return_value=b"deb") as get, \
+             mock.patch.object(cve_patch, "url_is_public", return_value=True), \
+             mock.patch("ryzen_pkg_agent.run", side_effect=[(0, wrong, ""), (0, right, "")]):
+            path = self.chroot.download_old_deb("zlib1g", "1:1.3", self.dest)
+        self.assertEqual(path, self.dest / "zlib1g_1.3_all.deb")
+        self.assertEqual(get.call_count, 2)
+        self.assertFalse((self.dest / "zlib1g_1.3_amd64.deb.part").exists())
+        self.assertFalse((self.dest / "zlib1g_1.3_amd64.deb").exists())
+
+    def test_download_returns_none_and_removes_part_file_on_write_error(self):
+        with mock.patch.object(cve_patch, "http_get", return_value=b"deb"), \
+             mock.patch.object(cve_patch, "url_is_public", return_value=True), \
+             mock.patch.object(Path, "write_bytes", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.chroot.download_old_deb("zlib1g", "1:1.3", self.dest)
+        self.assertFalse((self.dest / "zlib1g_1.3_amd64.deb.part").exists())
 
 
 if __name__ == "__main__":
