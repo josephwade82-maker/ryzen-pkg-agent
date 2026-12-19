@@ -233,6 +233,22 @@ def run(cmd, cwd=None, env=None, stdin_file=None, stdin_text=None):
 
 MIN_BENCHMARK_SAMPLES = 6
 BENCHMARK_CONFIDENCE = 0.95
+DEFAULT_BENCHMARK_RUNS = 10
+
+
+def benchmark_pin_command() -> tuple[list[str], int | None]:
+    """Return a taskset prefix and CPU id when CPU pinning is possible."""
+    get_affinity = getattr(os, "sched_getaffinity", None)
+    if get_affinity is None or not shutil.which("taskset"):
+        return [], None
+    try:
+        cpus = sorted(get_affinity(0))
+    except OSError:
+        return [], None
+    if not cpus:
+        return [], None
+    cpu = cpus[0]
+    return ["taskset", "-c", str(cpu)], cpu
 
 
 def parse_hyperfine_samples(data: dict) -> dict[str, list[float]]:
@@ -1936,8 +1952,14 @@ Reply with the diff only."""
         prefix = f"{extract_dir / 'usr' / 'bin'}:{extract_dir / 'bin'}"
         tuned_cmd = f"PATH={shlex.quote(prefix)}:\"$PATH\" {cmd}"
         out_json = self.pkg_work / "bench.json"
+        pin_prefix, pinned_cpu = benchmark_pin_command()
+        if pinned_cpu is not None:
+            print(f"      CPU pinning: taskset -c {pinned_cpu} (one CPU).")
+        else:
+            print("      CPU pinning: not available (keeping normal CPU scheduling).")
         args = [
-            "hyperfine", "--shell=default", "--warmup", "3", "--runs", "10", "--export-json", str(out_json),
+            *pin_prefix, "hyperfine", "--shell=default", "--warmup", "3",
+            "--runs", str(self.args.benchmark_runs), "--export-json", str(out_json),
             "-n", "stock", cmd, "-n", "tuned", tuned_cmd,
         ]
         rc, out, err = run(args, cwd=self.pkg_work)
@@ -1946,7 +1968,8 @@ Reply with the diff only."""
             self.state["stages"]["benchmark"] = {
                 "command": cmd, "error": "hyperfine failed",
                 "stock_version": stock_version, "tuned_version": tuned_version,
-                "versions_match": True,
+                "versions_match": True, "runs": self.args.benchmark_runs,
+                "pinned_cpu": pinned_cpu,
             }
             return
         try:
@@ -2006,6 +2029,8 @@ Reply with the diff only."""
             "reliable": result["reliable"],
             "noisy": result["noisy"],
             "verdict": result["verdict"],
+            "runs": self.args.benchmark_runs,
+            "pinned_cpu": pinned_cpu,
             "hyperfine_json": str(out_json),
         }
 
@@ -2132,6 +2157,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--pgo-workload", help="shell command that trains PGO profiles (enables PGO)")
     parser.add_argument("--benchmark-cmd", help="command to compare stock vs tuned, e.g. 'gawk --version'")
     parser.add_argument(
+        "--benchmark-runs", type=int, default=DEFAULT_BENCHMARK_RUNS, metavar="N",
+        help="hyperfine measurement runs per command (default: 10; at least 6 for a reliable verdict)",
+    )
+    parser.add_argument(
         "--sandbox", choices=["chroot", "host"], default=os.environ.get("RYZEN_SANDBOX", "chroot"),
         help="build in a clean chroot (default) or on the host (host libraries can leak)",
     )
@@ -2140,7 +2169,10 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--mirror", default="http://archive.ubuntu.com/ubuntu",
         help="Ubuntu mirror for the clean chroot and temporary source list",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.benchmark_runs < 1:
+        parser.error("--benchmark-runs must be 1 or more")
+    return args
 
 
 def main(argv=None) -> int:

@@ -251,7 +251,7 @@ def main() -> int:
     }
     argv = ["--package", PKG, "--arch", args.arch, "--unattended", "--no-check",
             "--sandbox", "chroot", "--max-retries", "1", "--benchmark-cmd", "pipecheck",
-            "--work-dir", str(work / "pipeline")]
+            "--benchmark-runs", "6", "--work-dir", str(work / "pipeline")]
     if args.sysroot:
         argv += ["--sysroot", args.sysroot]
 
@@ -288,6 +288,10 @@ def main() -> int:
         recorded = json.loads(args_file.read_text(encoding="utf-8"))
         require("--shell=default" in recorded,
                 f"hyperfine did not get --shell=default: {recorded}")
+        require("--runs" in recorded and recorded[recorded.index("--runs") + 1] == "6",
+                f"hyperfine did not get --runs 6: {recorded}")
+        require(bench.get("runs") == 6 and "pinned_cpu" in bench,
+                f"benchmark state missing runs or pinned_cpu: {bench}")
         commands = {}
         for i, token in enumerate(recorded):
             if token == "-n" and i + 2 < len(recorded):

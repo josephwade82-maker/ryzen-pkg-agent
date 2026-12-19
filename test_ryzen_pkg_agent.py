@@ -17,10 +17,12 @@ import check_chroot
 import check_launchpad_fallback as lp
 import check_releases
 import cve_patch
+import ryzen_pkg_agent
 from ryzen_pkg_agent import (
-    ChrootLock, CleanChroot, DebianOptimizerAgent, compare_samples, debootstrap_package_file,
-    launchpad_deb_url_allowed, median_confidence_range, parse_apt_changes, parse_args,
-    parse_dep_specs, parse_hyperfine_samples, sanitize_flags, temporary_apt_source_list,
+    ChrootLock, CleanChroot, DebianOptimizerAgent, benchmark_pin_command, compare_samples,
+    debootstrap_package_file, launchpad_deb_url_allowed, median_confidence_range,
+    parse_apt_changes, parse_args, parse_dep_specs, parse_hyperfine_samples, sanitize_flags,
+    temporary_apt_source_list,
 )
 
 
@@ -513,6 +515,33 @@ class CheckReleasesCleanupTest(unittest.TestCase):
         text = output.getvalue()
         self.assertIn("noble-amd64: 2.0 KiB", text)
         self.assertIn("noble-native: 512 B", text)
+
+
+class BenchmarkOptionsTest(unittest.TestCase):
+    def test_benchmark_runs_default_and_custom(self):
+        self.assertEqual(parse_args(["--package", "gawk"]).benchmark_runs, 10)
+        self.assertEqual(
+            parse_args(["--package", "gawk", "--benchmark-runs", "25"]).benchmark_runs, 25
+        )
+
+    def test_benchmark_runs_must_be_positive(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse_args(["--package", "gawk", "--benchmark-runs", "0"])
+
+    def test_pin_command_uses_taskset_and_first_allowed_cpu(self):
+        with mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value="/usr/bin/taskset"), \
+             mock.patch.object(ryzen_pkg_agent.os, "sched_getaffinity", return_value={8, 2, 5}, create=True):
+            prefix, cpu = benchmark_pin_command()
+        self.assertEqual(prefix, ["taskset", "-c", "2"])
+        self.assertEqual(cpu, 2)
+
+    def test_pin_command_skips_when_not_available(self):
+        with mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value=None), \
+             mock.patch.object(ryzen_pkg_agent.os, "sched_getaffinity", return_value={2}, create=True):
+            self.assertEqual(benchmark_pin_command(), ([], None))
+        with mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value="/usr/bin/taskset"), \
+             mock.patch.object(ryzen_pkg_agent.os, "sched_getaffinity", None, create=True):
+            self.assertEqual(benchmark_pin_command(), ([], None))
 
 
 class CompareSamplesTest(unittest.TestCase):
