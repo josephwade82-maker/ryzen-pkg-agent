@@ -268,6 +268,8 @@ def sha256_file(path: Path) -> str:
 REDACTED = "[REDACTED]"
 CACHE_SCHEMA = 1
 DEFAULT_CACHE_KEEP = 3
+BUILD_LOG_NAME_RE = re.compile(r"^build-[1-9]\d*\.log$")
+TEMP_CACHE_DIR_RE = re.compile(r"^\.(?:build-tmp-\d+|[0-9a-f]{64}\.tmp-\d+)$")
 
 
 def source_tree_hash(root: Path) -> str:
@@ -1371,6 +1373,15 @@ class DebianOptimizerAgent:
         if not valid:
             self.drop_corrupt_build_cache(key, reason)
             return False
+        raw_log_name = meta.get("build_log")
+        if raw_log_name is None:
+            log_name = "build-1.log"
+        elif (not isinstance(raw_log_name, str)
+                or not BUILD_LOG_NAME_RE.fullmatch(raw_log_name)):
+            self.drop_corrupt_build_cache(key, "invalid build log name")
+            return False
+        else:
+            log_name = raw_log_name
         try:
             if self.pkg_dir.exists():
                 shutil.rmtree(self.pkg_dir)
@@ -1382,7 +1393,6 @@ class DebianOptimizerAgent:
                 for patch in sorted(patches_dir.iterdir()):
                     if patch.is_file():
                         shutil.copy2(patch, self.pkg_work / patch.name)
-            log_name = meta.get("build_log") or "build-1.log"
             cached_log = entry / "build.log"
             if cached_log.is_file():
                 self.success_log = self.pkg_work / log_name
@@ -1466,26 +1476,40 @@ class DebianOptimizerAgent:
                 print(f"      Build cache removed old key: {old.name[:12]}")
 
     def prune_temp_cache_dirs(self) -> list[Path]:
-        """Remove leftover hidden temporary folders under this package cache."""
+        """Remove leftover known temporary folders, not source tree files."""
         root = self.cache_root()
         if not root.is_dir():
             return []
         removed = []
-        for dirpath, dirnames, _filenames in os.walk(root):
-            base = Path(dirpath)
-            for name in list(dirnames):
-                if not name.startswith("."):
-                    continue
-                path = base / name
+        try:
+            key_dirs = sorted(root.iterdir())
+        except OSError:
+            return []
+        for key_dir in key_dirs:
+            if (not key_dir.is_dir() or key_dir.is_symlink()
+                    or key_dir.name.startswith(".")):
+                continue
+            locations = [key_dir]
+            for sub in ("tests", "benchmark"):
+                sub_dir = key_dir / sub
+                if sub_dir.is_dir() and not sub_dir.is_symlink():
+                    locations.append(sub_dir)
+            for location in locations:
                 try:
-                    if path.is_symlink():
-                        path.unlink()
-                    else:
-                        shutil.rmtree(path)
-                    removed.append(path)
-                    dirnames.remove(name)
-                except OSError as exc:
-                    print(f"      warning: could not remove temp cache {name}: {exc}")
+                    entries = sorted(location.iterdir())
+                except OSError:
+                    continue
+                for path in entries:
+                    if not TEMP_CACHE_DIR_RE.fullmatch(path.name):
+                        continue
+                    try:
+                        if path.is_symlink() or path.is_file():
+                            path.unlink()
+                        else:
+                            shutil.rmtree(path)
+                        removed.append(path)
+                    except OSError as exc:
+                        print(f"      warning: could not remove temp cache {path.name}: {exc}")
         return removed
 
     def prune_cache(self, keep: int | None = None, current_key: str | None = None) -> list[Path]:

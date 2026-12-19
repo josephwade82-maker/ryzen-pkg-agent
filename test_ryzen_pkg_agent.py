@@ -923,6 +923,22 @@ class StageCacheTest(unittest.TestCase):
         self.assertFalse(self.agent.restore_build_cache(key))
         self.assertFalse((self.agent.cache_root() / key).exists())
 
+    def test_build_cache_rejects_unsafe_build_log_name(self):
+        key = self.agent.build_cache_key()
+        (self.pkg_work / "demo_1.0_amd64.deb").write_bytes(b"debdata")
+        log = self.pkg_work / "build-1.log"
+        log.write_text("build ok\n", encoding="utf-8")
+        self.agent.success_log = log
+        self.agent.save_build_cache(key)
+        meta_path = self.agent.cache_root() / key / "build" / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["build_log"] = "../escaped.log"
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        escaped = self.work / "escaped.log"
+        self.assertFalse(self.agent.restore_build_cache(key))
+        self.assertFalse(escaped.exists())
+        self.assertFalse((self.agent.cache_root() / key).exists())
+
     def test_build_cache_rejects_damaged_patch(self):
         key = self.agent.build_cache_key()
         (self.pkg_work / "demo_1.0_amd64.deb").write_bytes(b"debdata")
@@ -956,20 +972,40 @@ class StageCacheTest(unittest.TestCase):
         keep_dir = root / ("b" * 64)
         (keep_dir / "build").mkdir(parents=True)
         temp_dirs = [
-            root / ".orphan.tmp-1",
             key_dir / ".build-tmp-2",
-            key_dir / "tests" / ".abc.tmp-3",
-            key_dir / "benchmark" / ".def.tmp-4",
+            key_dir / "tests" / f".{'c' * 64}.tmp-3",
+            key_dir / "benchmark" / f".{'d' * 64}.tmp-4",
         ]
         for path in temp_dirs:
             path.mkdir(parents=True)
             (path / "partial").write_text("partial", encoding="utf-8")
         removed = self.agent.prune_cache(current_key=keep_dir.name)
-        self.assertTrue(set(temp_dirs).issubset(set(removed)))
+        self.assertEqual(set(removed), set(temp_dirs))
         for path in temp_dirs:
             self.assertFalse(path.exists())
         self.assertTrue(key_dir.is_dir())
         self.assertTrue((keep_dir / "build").is_dir())
+
+    def test_cache_prune_keeps_hidden_source_dirs(self):
+        root = self.agent.cache_root()
+        key_dir = root / ("a" * 64)
+        source = key_dir / "build" / "source"
+        hidden_dirs = [source / ".github", source / ".pc"]
+        for path in hidden_dirs:
+            path.mkdir(parents=True)
+            (path / "keep.txt").write_text("keep", encoding="utf-8")
+        hidden_file = source / ".keep"
+        hidden_file.write_text("keep", encoding="utf-8")
+        unknown_hidden = key_dir / ".vendor"
+        unknown_hidden.mkdir(parents=True)
+        temp = key_dir / ".build-tmp-1"
+        temp.mkdir()
+        removed = self.agent.prune_temp_cache_dirs()
+        self.assertEqual(removed, [temp])
+        for path in hidden_dirs + [unknown_hidden]:
+            self.assertTrue(path.is_dir())
+        self.assertTrue((source / ".github" / "keep.txt").is_file())
+        self.assertTrue(hidden_file.is_file())
 
     def test_cache_keep_must_be_positive(self):
         with contextlib.redirect_stderr(io.StringIO()):
