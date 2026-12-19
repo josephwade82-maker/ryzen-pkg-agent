@@ -17,6 +17,7 @@ JSON file, cached for a few hours.
 from __future__ import annotations
 
 import html
+import http.client
 import io
 import ipaddress
 import json
@@ -49,20 +50,32 @@ KNOWN_UPSTREAM_HOSTS = frozenset({
     "sourceware.org",
 })
 
-# Link targets on CVE pages that are not patch sources.
-SKIP_LINK_PARTS = (
-    "security-tracker.debian.org", "bugs.debian.org", "www.debian.org", "deb.freexian.com",
-    "bugs.gentoo.org", "bugzilla.redhat.com", "bugzilla.suse.com", "duckduckgo.com",
-    "github.com/advisories", "github.com/search", "nvd.nist.gov", "cve.mitre.org",
-    "www.cve.org", "euvd.enisa.europa.eu", "ubuntu.com/security", "launchpad.net",
-    "security-db", "salsa.debian.org",
-)
+# Known-host links on CVE pages that are not patch sources.
+SKIP_LINK_PARTS = ("github.com/advisories", "github.com/search")
 
 
 def _ip_is_public(ip) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
     return ip.is_global
+
+
+def _public_addresses(host: str, port: int | None) -> list[tuple]:
+    """Resolve host and return addresses only when all of them are public."""
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not infos:
+        raise OSError(f"could not resolve {host}")
+    addresses = []
+    for family, socktype, proto, _, sockaddr in infos:
+        address = sockaddr[0].split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError as exc:
+            raise OSError(f"bad address for {host}: {address}") from exc
+        if not _ip_is_public(ip):
+            raise OSError(f"blocked local or private address for {host}: {address}")
+        addresses.append((family, socktype, proto, sockaddr))
+    return addresses
 
 
 def url_is_public(url: str) -> bool:
@@ -76,41 +89,81 @@ def url_is_public(url: str) -> bool:
     if parts.scheme not in ("http", "https") or not host or parts.username or parts.password:
         return False
     host = host.lower().rstrip(".")
-    if not host or host == "localhost" or host.endswith(".localhost"):
+    if not host:
         return False
     try:
-        return _ip_is_public(ipaddress.ip_address(host))
-    except ValueError:
-        pass
-    try:
-        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        _public_addresses(host, None)
     except (OSError, UnicodeError):
         return False
-    if not infos:
-        return False
-    for info in infos:
-        address = info[4][0].split("%", 1)[0]
-        try:
-            ip = ipaddress.ip_address(address)
-        except ValueError:
-            return False
-        if not _ip_is_public(ip):
-            return False
     return True
 
 
+def _connect_public(host: str, port: int, timeout, source_address=None):
+    """Connect to a checked address so DNS cannot change it after the check."""
+    last_error = None
+    for family, socktype, proto, sockaddr in _public_addresses(host, port):
+        sock = socket.socket(family, socktype, proto)
+        try:
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            return sock
+        except OSError as exc:
+            last_error = exc
+            sock.close()
+    raise last_error or OSError(f"could not connect to {host}")
+
+
+class _SafeHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = _connect_public(
+            self.host, self.port, self.timeout, getattr(self, "source_address", None)
+        )
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _SafeHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        _SafeHTTPConnection.connect(self)
+        server_hostname = self._tunnel_host or self.host
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+
+
+class _SafeHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_SafeHTTPConnection, req)
+
+
+class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_SafeHTTPSConnection, req, context=self._context)
+
+
 class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, check=None):
+        self.check = check or url_is_public
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not url_is_public(newurl):
-            raise urllib.error.URLError("blocked redirect to a local or private address")
+        if not self.check(newurl):
+            raise urllib.error.URLError("blocked redirect to an unsafe address")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def http_get(url: str, timeout: int = 60, limit: int | None = None) -> bytes | None:
-    if not url_is_public(url):
+def http_get(url: str, timeout: int = 60, limit: int | None = None, check=None) -> bytes | None:
+    check = check or url_is_public
+    if not check(url):
         return None
     req = urllib.request.Request(url, headers={"User-Agent": "ryzen-pkg-agent/1.0"})
-    opener = urllib.request.build_opener(_PublicRedirectHandler)
+    opener = urllib.request.build_opener(
+        _SafeHTTPHandler, _SafeHTTPSHandler, _PublicRedirectHandler(check)
+    )
     try:
         with opener.open(req, timeout=timeout) as resp:
             return resp.read() if limit is None else resp.read(limit)
@@ -290,6 +343,11 @@ def upstream_host_allowed(url: str) -> bool:
     if port not in (None, 443):
         return False
     return host in KNOWN_UPSTREAM_HOSTS
+
+
+def upstream_fetch_allowed(url: str) -> bool:
+    """Return True when an upstream patch URL is on a known host with a public address."""
+    return upstream_host_allowed(url) and url_is_public(url)
 
 
 def to_patch_url(url: str) -> str | None:
@@ -556,7 +614,7 @@ def auto_patch(pkg_dir: Path, pkg: str, version: str, series: str, cache_dir: Pa
             if chosen:
                 groups[f"Ubuntu {uver} packaging"] = chosen
         for url in upstream_patch_urls(cve):
-            raw = http_get(url, timeout=45, limit=2_000_000)
+            raw = http_get(url, timeout=45, limit=2_000_000, check=upstream_fetch_allowed)
             if raw is None:
                 continue
             text = raw.decode("utf-8", "replace")

@@ -8,7 +8,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ryzen_pkg_agent import DebianOptimizerAgent, compare_timings, parse_dep_specs, sanitize_flags
+from ryzen_pkg_agent import (
+    ChrootLock, DebianOptimizerAgent, compare_timings, parse_apt_changes, parse_dep_specs,
+    sanitize_flags,
+)
 
 
 def make_agent(pkg_dir: Path | None = None) -> DebianOptimizerAgent:
@@ -16,6 +19,18 @@ def make_agent(pkg_dir: Path | None = None) -> DebianOptimizerAgent:
     if pkg_dir is not None:
         agent.pkg_dir = pkg_dir
     return agent
+
+
+class ParseAptChangesTest(unittest.TestCase):
+    def test_finds_upgraded_and_removed_packages(self):
+        output = (
+            "Inst libtext-charwidth-perl (0.04-11build3 Ubuntu:24.04/noble [amd64])\n"
+            "Inst zlib1g [1:1.3.dfsg-3.1ubuntu2.2] (1:1.3.dfsg-3.1ubuntu2.3 Ubuntu:24.04/noble-updates [amd64])\n"
+            "Remv old-pkg [1.0]\n"
+            "Inst cowsay:amd64 [3.0] (3.1 Ubuntu:24.04/noble [amd64])\n"
+            "Conf zlib1g (1:1.3.dfsg-3.1ubuntu2.3 Ubuntu:24.04/noble-updates [amd64])\n"
+        )
+        self.assertEqual(parse_apt_changes(output), ["zlib1g", "old-pkg", "cowsay"])
 
 
 class ParseDepSpecsTest(unittest.TestCase):
@@ -133,6 +148,8 @@ class TestRunResultTest(unittest.TestCase):
             "no tests were found\n",
             "Ran 0 tests in 0.000s\n\nOK\n",
             "0 tests passed\n",
+            "0% tests passed, 0 tests failed out of 0\n",
+            "PASS: 0 tests\n",
             "1..0 # SKIP no tests\n",
         ):
             with self.subTest(output=output):
@@ -180,22 +197,48 @@ class FakeChroot:
         self.root = root
         self.removed = []
         self.restored = []
+        self.restored_backups = []
         self.fail = ""
         self.versions = {}
+        self.changes = []
+        self.use_preload = False
 
     def exists(self):
         return True
 
+    def has_tool(self, name):
+        return name == "dpkg-repack"
+
     def package_versions(self):
         return dict(self.versions)
 
-    def apt_satisfy(self, specs):
+    def apt_update(self):
+        pass
+
+    def repair_dpkg(self):
+        if self.fail == "repair":
+            raise RuntimeError("dpkg recovery failed")
+
+    def satisfy_changes(self, specs):
+        return list(self.changes)
+
+    def available_versions(self, names):
+        if self.fail == "availability":
+            return {}
+        return {name: {self.versions[name]} for name in names if name in self.versions}
+
+    def apt_satisfy(self, specs, update=True):
         self.versions["partial-dep"] = "1.0"
         raise RuntimeError("Could not install Build-Depends in the chroot:")
 
     def run(self, cmd, **kwargs):
         if cmd == ["dpkg-checkbuilddeps"]:
             return 1, "Unmet build dependencies: libfoo-dev\n", ""
+        if cmd[0] == "sh" and "dpkg-repack" in cmd[2]:
+            pkg = cmd[2].split()[-1]
+            backup = self.root / ".ryzen-build-deps-debs"
+            backup.mkdir(exist_ok=True)
+            (backup / f"{pkg}_1.0_amd64.deb").write_bytes(b"deb")
         return 0, "", ""
 
     def remove_packages(self, names):
@@ -203,10 +246,21 @@ class FakeChroot:
             raise RuntimeError("purge failed")
         self.removed.append(list(names))
 
-    def restore_packages(self, changed):
-        if self.fail == "restore":
+    def download_old_deb(self, name, version, dest_dir):
+        if self.fail in ("download", "restore_and_download"):
+            return None
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / f"{name}_{version.split(':')[-1]}_amd64.deb"
+        dest.write_bytes(b"deb")
+        return dest
+
+    def restore_packages(self, changed, backups=None):
+        if self.fail in ("restore", "restore_and_download"):
             raise RuntimeError("restore failed")
+        if self.fail == "restore_once" and not backups:
+            raise RuntimeError("version not found")
         self.restored.append(dict(changed))
+        self.restored_backups.append(dict(backups or {}))
 
 
 class ChrootJournalTest(unittest.TestCase):
@@ -218,6 +272,33 @@ class ChrootJournalTest(unittest.TestCase):
         self.chroot = FakeChroot(self.root)
         self.agent.chroot = self.chroot
         self.journal = self.root / ".ryzen-build-deps.json"
+        lock_path = self.root.parent / f".{self.root.name}.lock"
+        self.addCleanup(lambda: lock_path.unlink(missing_ok=True))
+
+    def test_cleanup_refuses_when_sysroot_lock_is_held_elsewhere(self):
+        self.agent.update_chroot_journal(["help2man"], {})
+        other = ChrootLock(self.root)
+        with other.hold():
+            with self.assertRaises(RuntimeError) as ctx:
+                self.agent.cleanup_chroot_packages()
+        self.assertIn("in use by another run", str(ctx.exception))
+        self.assertTrue(self.journal.exists())
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(self.agent.cleanup_chroot_packages())
+        self.assertFalse(self.journal.exists())
+
+    def test_sysroot_lock_is_reentrant_and_exclusive(self):
+        first = ChrootLock(self.root)
+        second = ChrootLock(self.root)
+        with first.hold():
+            with first.hold():
+                with self.assertRaises(RuntimeError):
+                    with second.hold():
+                        pass
+        with second.hold():
+            with self.assertRaises(RuntimeError):
+                with first.hold():
+                    pass
 
     def test_update_merges_and_keeps_first_version(self):
         self.agent.update_chroot_journal(["help2man"], {"libc6": "2.39-0ubuntu8"})
@@ -231,7 +312,7 @@ class ChrootJournalTest(unittest.TestCase):
         self.agent.update_chroot_journal(["help2man", "texinfo"], {"libc6": "2.39"})
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.agent.cleanup_chroot_packages()
+            self.assertTrue(self.agent.cleanup_chroot_packages())
         self.assertEqual(self.chroot.removed, [["help2man", "texinfo"]])
         self.assertEqual(self.chroot.restored, [{"libc6": "2.39"}])
         self.assertFalse(self.journal.exists())
@@ -242,13 +323,22 @@ class ChrootJournalTest(unittest.TestCase):
         self.chroot.fail = "remove"
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.agent.cleanup_chroot_packages()
+            self.assertFalse(self.agent.cleanup_chroot_packages())
+        self.assertTrue(self.journal.exists())
+        self.assertIn("Could not clean the chroot", out.getvalue())
+
+    def test_cleanup_keeps_journal_when_dpkg_recovery_fails(self):
+        self.agent.update_chroot_journal(["help2man"], {})
+        self.chroot.fail = "repair"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertFalse(self.agent.cleanup_chroot_packages())
         self.assertTrue(self.journal.exists())
         self.assertIn("Could not clean the chroot", out.getvalue())
 
     def test_cleanup_without_journal_is_a_noop(self):
         with contextlib.redirect_stdout(io.StringIO()):
-            self.agent.cleanup_chroot_packages()
+            self.assertTrue(self.agent.cleanup_chroot_packages())
         self.assertEqual(self.chroot.removed, [])
         self.assertEqual(self.chroot.restored, [])
 
@@ -272,6 +362,30 @@ class ChrootJournalTest(unittest.TestCase):
         self.assertEqual(self.chroot.restored, [{"libc6": "2.39", "gone": "3.0"}])
         self.assertFalse(self.journal.exists())
 
+    def test_cleanup_downloads_missing_old_version_when_apt_fails(self):
+        self.chroot.versions = {"libc6": "2.39"}
+        self.agent.save_chroot_baseline()
+        self.chroot.versions = {"libc6": "2.40"}
+        self.chroot.fail = "restore_once"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(self.agent.cleanup_chroot_packages())
+        self.assertEqual(self.chroot.restored, [{"libc6": "2.39"}])
+        self.assertEqual(
+            self.chroot.restored_backups,
+            [{"libc6": self.root / ".ryzen-build-deps-debs" / "libc6_2.39_amd64.deb"}],
+        )
+        self.assertFalse(self.journal.exists())
+        self.assertFalse((self.root / ".ryzen-build-deps-debs").exists())
+
+    def test_cleanup_keeps_journal_when_download_fails(self):
+        self.chroot.versions = {"libc6": "2.39"}
+        self.agent.save_chroot_baseline()
+        self.chroot.versions = {"libc6": "2.40"}
+        self.chroot.fail = "restore_and_download"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.agent.cleanup_chroot_packages())
+        self.assertTrue(self.journal.exists())
+
     def test_install_build_deps_saves_baseline_before_install_fails(self):
         self.agent.pkg_dir = self.pkg_dir = self.root / "src"
         self.agent.pkg_work = self.root
@@ -288,6 +402,46 @@ class ChrootJournalTest(unittest.TestCase):
         self.assertEqual(self.chroot.removed, [["partial-dep"]])
         self.assertEqual(self.chroot.restored, [])
         self.assertFalse(self.journal.exists())
+        self.assertFalse((self.root / ".ryzen-build-deps-debs").exists())
+
+    def test_install_refuses_when_old_version_is_missing_from_apt(self):
+        self.agent.pkg_dir = self.root / "src"
+        self.agent.pkg_work = self.root
+        self.chroot.versions = {"base": "1.0", "upgraded": "1.0"}
+        self.chroot.changes = ["upgraded"]
+        self.chroot.fail = "availability"
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.agent.install_build_deps()
+        self.assertIn("Refusing to install Build-Depends", str(ctx.exception))
+        self.assertIn("upgraded=1.0", str(ctx.exception))
+        self.assertNotIn("partial-dep", self.chroot.versions)
+        self.assertEqual(self.chroot.removed, [])
+        self.assertFalse(self.journal.exists())
+
+    def test_changed_package_is_backed_up_before_install(self):
+        self.agent.pkg_dir = self.root / "src"
+        self.agent.pkg_work = self.root
+        self.chroot.versions = {"base": "1.0", "upgraded": "1.0"}
+        self.chroot.changes = ["upgraded", "upgraded"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                self.agent.install_build_deps()
+        data = json.loads(self.journal.read_text(encoding="utf-8"))
+        self.assertEqual(data["backups"], {"upgraded": "upgraded_1.0_amd64.deb"})
+        self.assertTrue((self.root / ".ryzen-build-deps-debs" / "upgraded_1.0_amd64.deb").is_file())
+        # An upgrade happened before cleanup; restore must receive the saved .deb.
+        self.chroot.versions["upgraded"] = "2.0"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(self.agent.cleanup_chroot_packages())
+        self.assertEqual(self.chroot.removed, [["partial-dep"]])
+        self.assertEqual(self.chroot.restored, [{"upgraded": "1.0"}])
+        self.assertEqual(
+            self.chroot.restored_backups,
+            [{"upgraded": self.root / ".ryzen-build-deps-debs" / "upgraded_1.0_amd64.deb"}],
+        )
+        self.assertFalse(self.journal.exists())
+        self.assertFalse((self.root / ".ryzen-build-deps-debs").exists())
 
 
 if __name__ == "__main__":

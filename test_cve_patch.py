@@ -216,6 +216,87 @@ class PublicAddressTest(unittest.TestCase):
         with self.assertRaises(cve_patch.urllib.error.URLError):
             handler.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1:8080/admin")
 
+    def test_connect_pins_checked_address_without_resolving_again(self):
+        infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        created = []
+
+        class FakeSocket:
+            def __init__(self, family, socktype, proto):
+                self.connected = None
+                created.append(self)
+
+            def settimeout(self, timeout):
+                pass
+
+            def setsockopt(self, *args):
+                pass
+
+            def connect(self, address):
+                self.connected = address
+
+            def close(self):
+                pass
+
+        with (
+            mock.patch.object(cve_patch.socket, "getaddrinfo", return_value=infos) as gai,
+            mock.patch.object(cve_patch.socket, "socket", FakeSocket),
+        ):
+            conn = cve_patch._SafeHTTPConnection("tracker.example", 443)
+            conn.connect()
+        self.assertEqual(gai.call_count, 1)
+        self.assertEqual(conn.sock.connected, ("93.184.216.34", 443))
+        self.assertEqual(len(created), 1)
+
+    def test_connect_rejects_private_address_before_socket(self):
+        infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+        with (
+            mock.patch.object(cve_patch.socket, "getaddrinfo", return_value=infos),
+            mock.patch.object(cve_patch.socket, "socket", side_effect=AssertionError("socket used")),
+        ):
+            with self.assertRaises(OSError):
+                cve_patch._SafeHTTPConnection("rebind.example", 443).connect()
+
+    def test_http_get_uses_safe_connection_handlers(self):
+        handlers = []
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n=None):
+                return b"ok"
+
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                return FakeResponse()
+
+        def fake_build(*args):
+            handlers.extend(args)
+            return FakeOpener()
+
+        with (
+            mock.patch.object(cve_patch, "url_is_public", return_value=True),
+            mock.patch.object(cve_patch.urllib.request, "build_opener", side_effect=fake_build),
+        ):
+            self.assertEqual(cve_patch.http_get("https://tracker.example/x"), b"ok")
+        self.assertIn(cve_patch._SafeHTTPHandler, handlers)
+        self.assertIn(cve_patch._SafeHTTPSHandler, handlers)
+
+    def test_upstream_redirect_to_unknown_host_is_blocked(self):
+        req = cve_patch.urllib.request.Request("https://github.com/x/commit/abc1234.patch")
+        handler = cve_patch._PublicRedirectHandler(cve_patch.upstream_fetch_allowed)
+        with self.assertRaises(cve_patch.urllib.error.URLError):
+            handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example/patch")
+        with mock.patch.object(
+            cve_patch.urllib.request, "build_opener", side_effect=AssertionError("network used")
+        ):
+            self.assertIsNone(cve_patch.http_get(
+                "https://evil.example/patch", check=cve_patch.upstream_fetch_allowed
+            ))
+
 
 SAFE_PATCH = "--- a/src/a.c\n+++ b/src/a.c\n@@ -1 +1 @@\n-x\n+y\n"
 UNSAFE_PATCH = "--- a/../escape.txt\n+++ b/../escape.txt\n@@ -0,0 +1 @@\n+x\n"

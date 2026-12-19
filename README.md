@@ -22,6 +22,8 @@ use **Ubuntu 26.04 LTS** instead. The scripts also work there (GCC 15.2, LLVM 21
 | `setup_toolchain.sh` | Installs the same tools on an Ubuntu 26.10 or 26.04 host and enables `deb-src`. |
 | `check_test_gate.py` | Self-check: a tuned build with broken behavior must fail the test gate. |
 | `check_cve_sandbox.py` | Self-check: a CVE patch cannot follow a source-tree symlink to `/tmp` inside the chroot. |
+| `check_build_deps_cleanup.py` | Self-check: failed and killed Build-Depends installs are cleaned from the saved baseline by a fresh agent. |
+| `check_chroot.py` | Self-check runner: runs the test gate, CVE sandbox, and Build-Depends cleanup checks in order. |
 
 Python 3.10+ is enough. The code uses the standard library only, so there is no `pip install` step.
 
@@ -85,16 +87,35 @@ silently using a host library, and the `.deb` cannot link to host-only files.
    base image for this release from `cdimage.ubuntu.com/ubuntu-base` (about 30 MB).
    The release name comes from `/etc/os-release`. The chroot is cached and reused.
 2. It writes APT sources (main, universe, updates, security, with `deb-src`) and
-   installs the toolchain: compilers, debhelper, fakeroot, quilt, ccache, mold, lld,
-   cmake, meson, Rust, and friends.
+   installs the toolchain: compilers, debhelper, fakeroot, quilt, dpkg-repack, ccache,
+   mold, lld, cmake, meson, Rust, and friends.
 3. The source tree and work directory are bind-mounted at `/build` inside the chroot.
    `dpkg-checkbuilddeps` runs there. Missing packages are installed with
    `apt-get satisfy` inside the chroot, so the package's `Build-Depends` are met.
    The agent saves the installed package list before it installs anything. It
-   records the packages added for the run and removes them when the run ends,
-   so each run starts from the same clean package set. If an install fails or a
-   run is interrupted, the next run or the cleanup at the end compares the
-   chroot with the saved list and removes or restores the leftover packages.
+   simulates the `apt-get satisfy` step to find installed packages that apt will
+   upgrade or remove. Before any package changes, it checks that each old
+   version is still offered by the APT repositories. If one is missing, it
+   refuses the install and removes the baseline journal, so the chroot stays
+   clean. Otherwise it saves their current `.deb` files with `dpkg-repack`
+   before apt changes them. It records the packages added for the run and
+   removes them when the run ends, so each run starts from the same clean
+   package set. If an install fails or a run is interrupted, the next run or
+   the cleanup at the end compares the chroot with the saved list and removes
+   or restores the leftover packages. Changed packages are restored from the
+   saved `.deb` files, so restore still works when their old version is no
+   longer in the APT repositories. Without a saved `.deb` file (for example,
+   when a backup failed or a journal comes from an older run), cleanup first
+   tries APT. If APT no longer offers the old version, cleanup downloads it
+   from the Ubuntu Launchpad archive and checks the package name and version.
+   If that download also fails, cleanup prints an error and keeps the journal
+   for the next run. The next run then stops at
+   the start instead of building in the dirty chroot. Before cleanup changes
+   packages, it runs `dpkg --configure -a` to recover an apt/dpkg step that was
+   killed in the middle. A lock file next to the chroot lets only one run use
+   its package set at a time. A second run that uses the same chroot stops
+   with an error that shows the lock file and, when known, the PID of the
+   other run.
 4. `dpkg-buildpackage`, PGO passes, the test stage, CVE patch application and LLM
    patch application run inside the chroot with a minimal environment. Nothing from the host `PATH`,
    `CFLAGS`, `LD_LIBRARY_PATH` or `DPKG_ADMINDIR` reaches the build. For these
@@ -165,9 +186,12 @@ official patches in this order:
 
 Before each download, the agent resolves the host name and stops if any address
 is local, private or not public (for example `127.0.0.1`, `10.x.x.x` or
-`169.254.x.x`). It also checks every redirect target the same way. This stops a
-tracker link from pointing the agent at a local service. A DNS name that changes
-its address after the check can still point at a local address.
+`169.254.x.x`). The connection then goes to that checked IP address, so a second
+DNS answer cannot change the target after the check. TLS still checks the
+certificate for the original host name. The agent also checks every redirect
+target the same way. For upstream patches, a redirect must also stay on the
+known host list. This stops a tracker link from pointing the agent at a local
+service or an unknown host.
 
 Every patch is checked before it is applied: it must pass the same path checks as
 an LLM diff. It rejects absolute paths, `..`, `debian/changelog`, `.git`, symlinks
@@ -216,6 +240,26 @@ dry-run and apply through the runner. Run it on a host with a prepared chroot:
 
 ```bash
 python3 check_cve_sandbox.py --sysroot /path/to/chroot --arch native
+```
+
+`check_build_deps_cleanup.py` is a chroot-backed self-check for the saved
+package baseline. It uses a fixture that needs `cowsay` and `hello` and runs
+two cases. In the first, `install_build_deps` fails after apt changed packages
+but before it records them. In the second, a child process runs
+`install_build_deps` and the check kills the whole process group when
+`apt-get satisfy` has started changing packages. In both cases a fresh agent
+must clean up from the saved journal, restore the starting package versions,
+and remove the test packages. Run it on a host with a prepared chroot:
+
+```bash
+python3 check_build_deps_cleanup.py --sysroot /path/to/chroot
+```
+
+`check_chroot.py` runs all three chroot-backed self-checks in order against one
+chroot. It reports `FAIL` and exits with code 1 if any check fails:
+
+```bash
+python3 check_chroot.py --sysroot /path/to/chroot --arch native
 ```
 
 The test step is a gate. After the build, the agent runs the package's own test

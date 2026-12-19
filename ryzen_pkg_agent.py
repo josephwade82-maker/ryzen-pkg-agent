@@ -33,6 +33,8 @@ Environment: LLM_API_KEY (required unless --default-flags), LLM_BASE_URL, LLM_MO
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import platform
@@ -42,6 +44,7 @@ import shutil
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -117,10 +120,10 @@ TEST_RUNNER_RE = re.compile(
 TEST_EVIDENCE_RE = re.compile(
     r"(?:"
     r"^\s*ok\s+[1-9]\d*\b|"
-    r"^\s*PASS(?:\s*:.*|\s*$)|"
+    r"^\s*PASS(?:\s*:\s*(?!0\b)\S.*|\s*$)|"
     r"^\s*#\s*(?:TOTAL|PASS):\s*[1-9]\d*\b|"
     r"^\s*\d+/\d+\s+Test\s+#\d+:.*\bPassed\b|"
-    r"\b[1-9]\d*%\s+tests?\s+passed\b|"
+    r"\b100%\s+tests?\s+passed\b|"
     r"\b[1-9]\d*\s+tests?\s+passed\b|"
     r"\b[1-9]\d*\s+passed\b|"
     r"\bRan\s+[1-9]\d*\s+tests?\b|"
@@ -134,7 +137,7 @@ BASE_TOOLS = [
     "build-essential", "dpkg-dev", "debhelper", "fakeroot", "quilt", "ccache",
     "mold", "lld", "cmake", "ninja-build", "meson", "pkg-config", "autoconf",
     "automake", "libtool", "gcc", "g++", "gfortran", "clang", "rustc", "cargo",
-    "patch", "xz-utils", "ca-certificates",
+    "patch", "xz-utils", "ca-certificates", "dpkg-repack",
 ]
 
 # In an unprivileged user namespace only one uid and gid map to root. When the
@@ -159,6 +162,16 @@ def host_deb_arch() -> str:
         "x86_64": "amd64", "aarch64": "arm64", "armv7l": "armhf", "ppc64le": "ppc64el",
         "riscv64": "riscv64", "s390x": "s390x",
     }.get(platform.machine(), platform.machine())
+
+
+def parse_apt_changes(output: str) -> list[str]:
+    """Installed packages that apt will upgrade, downgrade, or remove."""
+    changed = []
+    for line in output.splitlines():
+        match = re.match(r"^(?:Inst|Remv)\s+([^\s:]+)(?::\S+)?\s+\[", line)
+        if match:
+            changed.append(match.group(1))
+    return changed
 
 
 def parse_dep_specs(text: str) -> list[str]:
@@ -300,6 +313,56 @@ class LLM:
             if "temperature" in detail.lower() and "temperature" in payload:
                 return self._post({k: v for k, v in payload.items() if k != "temperature"})
             raise RuntimeError(f"LLM HTTP {exc.code}: {detail}") from exc
+
+
+class ChrootLock:
+    """Exclusive flock for one chroot sysroot, shared by all processes."""
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.path = self.root.parent / f".{self.root.name}.lock"
+        self.fd: int | None = None
+        self.depth = 0
+
+    @contextlib.contextmanager
+    def hold(self):
+        if self.depth == 0:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                try:
+                    holder = os.pread(fd, 64, 0).decode("utf-8", "replace").strip()
+                except OSError:
+                    holder = ""
+                os.close(fd)
+                who = f" (PID {holder})" if holder else ""
+                raise RuntimeError(
+                    f"The chroot {self.root} is in use by another run{who}. "
+                    f"Wait for it to finish. Lock file: {self.path}"
+                ) from None
+            except OSError:
+                os.close(fd)
+                raise
+            try:
+                os.ftruncate(fd, 0)
+                os.write(fd, f"{os.getpid()}\n".encode())
+            except OSError:
+                pass
+            self.fd = fd
+        self.depth += 1
+        try:
+            yield
+        finally:
+            self.depth -= 1
+            if self.depth == 0:
+                fd, self.fd = self.fd, None
+                if fd is not None:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(fd)
 
 
 class CleanChroot:
@@ -514,16 +577,44 @@ class CleanChroot:
         say("      Clean chroot ready.")
         return True
 
-    def apt_satisfy(self, specs: list[str]) -> None:
+    def apt_update(self) -> None:
         rc, out, err = self.run(self.apt("update"), preload=self.use_preload)
         if rc != 0:
             raise RuntimeError("apt-get update failed in the chroot:\n" + tail(err or out, 1500))
+
+    def satisfy_changes(self, specs: list[str]) -> list[str]:
+        """Return installed packages that apt-get satisfy will upgrade or remove."""
+        rc, out, err = self.run(
+            self.apt("satisfy", "-s", "--no-install-recommends", "--no-install-suggests", *specs),
+            preload=self.use_preload,
+        )
+        if rc != 0:
+            raise RuntimeError("Could not plan Build-Depends install in the chroot:\n" + tail(err or out, 2000))
+        return parse_apt_changes(out)
+
+    def apt_satisfy(self, specs: list[str], update: bool = True) -> None:
+        if update:
+            self.apt_update()
         rc, out, err = self.run(
             self.apt("satisfy", "-y", "--no-install-recommends", "--no-install-suggests", *specs),
             preload=self.use_preload,
         )
         if rc != 0:
             raise RuntimeError("Could not install Build-Depends in the chroot:\n" + tail(err or out, 2000))
+
+    def available_versions(self, names: list[str]) -> dict[str, set[str]]:
+        """Return versions offered by APT repositories for each package name."""
+        if not names:
+            return {}
+        rc, out, err = self.run(["apt-cache", "madison", *names], preload=self.use_preload)
+        if rc != 0:
+            raise RuntimeError("Could not list APT package versions:\n" + tail(err or out, 1500))
+        versions: dict[str, set[str]] = {}
+        for line in out.splitlines():
+            parts = [part.strip() for part in line.split("|")]
+            if len(parts) >= 3 and parts[2].endswith("Packages"):
+                versions.setdefault(parts[0], set()).add(parts[1])
+        return versions
 
     def package_versions(self) -> dict[str, str]:
         """Return installed package versions in the chroot."""
@@ -537,6 +628,12 @@ class CleanChroot:
                 versions[parts[0]] = parts[1]
         return versions
 
+    def repair_dpkg(self) -> None:
+        """Recover dpkg after a killed install before cleanup changes packages."""
+        rc, out, err = self.run(["dpkg", "--configure", "-a"], preload=self.use_preload)
+        if rc != 0:
+            raise RuntimeError("Could not recover interrupted dpkg state in the chroot:\n" + tail(err or out, 1500))
+
     def remove_packages(self, names: list[str]) -> None:
         rc, out, err = self.run(
             self.apt("purge", "-y", "--no-install-recommends", *names), preload=self.use_preload
@@ -544,8 +641,43 @@ class CleanChroot:
         if rc != 0:
             raise RuntimeError("Could not remove Build-Depends from the chroot:\n" + tail(err or out, 2000))
 
-    def restore_packages(self, versions: dict[str, str]) -> None:
-        specs = [f"{name}={version}" for name, version in sorted(versions.items())]
+    def download_old_deb(self, name: str, version: str, dest_dir: Path) -> Path | None:
+        """Download an old .deb from Launchpad when APT no longer has the version."""
+        clean = version.split(":", 1)[-1]
+        for arch in dict.fromkeys((self.arch, "all")):
+            fname = f"{name}_{clean}_{arch}.deb"
+            quoted = urllib.parse.quote(fname, safe="+~.-_")
+            url = "https://launchpad.net/ubuntu/+archive/primary/+files/" + quoted
+            data = cve_patch.http_get(url, timeout=60, limit=200_000_000)
+            if data is None:
+                continue
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            tmp = dest_dir / (fname + ".part")
+            tmp.write_bytes(data)
+            rc, out, _ = run(["dpkg-deb", "-f", str(tmp), "Package", "Version"])
+            fields = {}
+            if rc == 0:
+                for line in out.splitlines():
+                    if ":" in line:
+                        key, value = line.split(":", 1)
+                        fields[key.strip()] = value.strip()
+            if fields.get("Package") == name and fields.get("Version") == version:
+                dest = dest_dir / fname
+                tmp.replace(dest)
+                return dest
+            tmp.unlink(missing_ok=True)
+        return None
+
+    def restore_packages(self, versions: dict[str, str], backups: dict[str, Path] | None = None) -> None:
+        backups = backups or {}
+        specs = []
+        for name, version in sorted(versions.items()):
+            deb = backups.get(name)
+            if deb is not None:
+                inside = "/" + deb.resolve().relative_to(self.root.resolve()).as_posix()
+                specs.append(inside)
+            else:
+                specs.append(f"{name}={version}")
         rc, out, err = self.run(
             self.apt("install", "-y", "--no-install-recommends", "--allow-downgrades", *specs),
             preload=self.use_preload,
@@ -580,6 +712,7 @@ class DebianOptimizerAgent:
         if args.sandbox == "chroot":
             root = Path(args.sysroot).resolve() if args.sysroot else self.work / "sysroot" / f"{self.series or 'ubuntu'}-{host_deb_arch()}"
             self.chroot = CleanChroot(root, self.series, args.mirror, host_deb_arch(), self.work / "sandbox")
+            self._chroot_lock: ChrootLock | None = ChrootLock(root)
             self.state["sandbox"] = {"type": "chroot", "root": str(root), "series": self.series, "mirror": args.mirror}
         else:
             self.state["sandbox"] = {"type": "host"}
@@ -645,8 +778,55 @@ class DebianOptimizerAgent:
         rel = Path(path).resolve().relative_to(self.pkg_work.resolve())
         return "/build" + ("/" + str(rel) if str(rel) != "." else "")
 
+    def hold_chroot_lock(self):
+        """Hold the per-sysroot lock for the whole package-changing lifecycle."""
+        if not self.chroot:
+            return contextlib.nullcontext()
+        root = Path(self.chroot.root)
+        lock = getattr(self, "_chroot_lock", None)
+        expected = root.parent / f".{root.name}.lock"
+        if lock is None or lock.path != expected:
+            lock = ChrootLock(root)
+            self._chroot_lock = lock
+        return lock.hold()
+
     def chroot_journal_path(self) -> Path | None:
         return (self.chroot.root / ".ryzen-build-deps.json") if self.chroot else None
+
+    def chroot_backup_dir(self) -> Path | None:
+        return (self.chroot.root / ".ryzen-build-deps-debs") if self.chroot else None
+
+    def backup_chroot_packages(self, names: list[str]) -> None:
+        """Save .deb files for installed packages before apt changes them."""
+        if not self.chroot or not names:
+            return
+        dir_path = self.chroot_backup_dir()
+        dir_path.mkdir(parents=True, exist_ok=True)
+        path = self.chroot_journal_path()
+        data = json.loads(path.read_text(encoding="utf-8")) if path and path.exists() else {"added": [], "changed": {}}
+        backups = data.setdefault("backups", {})
+        missing = [name for name in sorted(set(names)) if name not in backups]
+        if not missing:
+            return
+        if not self.chroot.has_tool("dpkg-repack"):
+            raise RuntimeError(
+                "The clean chroot needs dpkg-repack to save packages before an upgrade. "
+                "Recreate the chroot or install dpkg-repack in it."
+            )
+        inside = "/" + dir_path.relative_to(self.chroot.root).as_posix()
+        for name in missing:
+            before = set(dir_path.iterdir())
+            rc, out, err = self.chroot.run(
+                ["sh", "-c", f"cd {shlex.quote(inside)} && dpkg-repack {shlex.quote(name)}"],
+                preload=self.chroot.use_preload,
+            )
+            created = [p for p in set(dir_path.iterdir()) - before if p.suffix == ".deb"]
+            if rc != 0 or len(created) != 1:
+                raise RuntimeError(
+                    f"Could not back up chroot package {name} before install:\n" + tail(err or out, 1500)
+                )
+            backups[name] = created[0].name
+            self.write_chroot_journal(data)
 
     def write_chroot_journal(self, data: dict) -> None:
         path = self.chroot_journal_path()
@@ -683,15 +863,47 @@ class DebianOptimizerAgent:
             data.setdefault("changed", {}).setdefault(name, version)
         self.write_chroot_journal(data)
 
-    def cleanup_chroot_packages(self) -> None:
-        """Remove Build-Depends installed by this or an interrupted run."""
+    def download_missing_chroot_packages(self, changed: dict[str, str], backups: dict[str, Path],
+                                         dir_path: Path, data: dict) -> bool:
+        """Fetch old .deb files for changed packages that have no saved backup."""
+        missing = [name for name in sorted(changed) if name not in backups]
+        if not missing:
+            return False
+        print(f"      APT could not restore the old version; fetching from Launchpad: {' '.join(missing)}")
+        fetched = False
+        for name in missing:
+            deb = self.chroot.download_old_deb(name, changed[name], dir_path)
+            if deb is not None:
+                backups[name] = deb
+                data.setdefault("backups", {})[name] = deb.name
+                fetched = True
+        if fetched:
+            self.write_chroot_journal(data)
+        return fetched
+
+    def cleanup_chroot_packages(self) -> bool:
+        """Remove Build-Depends installed by this or an interrupted run.
+
+        Return False when cleanup failed and the journal was kept.
+        """
+        with self.hold_chroot_lock():
+            return self._cleanup_chroot_packages()
+
+    def _cleanup_chroot_packages(self) -> bool:
         if not self.chroot or not self.chroot.exists():
-            return
+            return True
         path = self.chroot_journal_path()
-        if path is None or not path.exists():
-            return
+        dir_path = self.chroot_backup_dir()
+        if path is None:
+            return True
+        if not path.exists():
+            if dir_path is not None and dir_path.exists():
+                shutil.rmtree(dir_path, ignore_errors=True)
+            return True
         data = json.loads(path.read_text(encoding="utf-8"))
         try:
+            # A killed apt/dpkg run can leave packages unpacked but not configured.
+            self.chroot.repair_dpkg()
             added = set(data.get("added", []))
             changed = dict(data.get("changed", {}))
             baseline = data.get("baseline")
@@ -703,20 +915,37 @@ class DebianOptimizerAgent:
                 for name, version in baseline.items():
                     if version and current.get(name) != version:
                         changed.setdefault(name, version)
+            backups = {}
+            for name, fname in (data.get("backups") or {}).items():
+                deb = dir_path / fname if dir_path is not None else None
+                if deb is not None and deb.is_file():
+                    backups[name] = deb
             added_list = sorted(added)
             if added_list:
                 print(f"      Removing Build-Depends from the chroot: {' '.join(added_list)}")
                 self.chroot.remove_packages(added_list)
             if changed:
                 print(f"      Restoring chroot packages: {' '.join(changed)}")
-                self.chroot.restore_packages(changed)
+                try:
+                    self.chroot.restore_packages(changed, backups)
+                except RuntimeError:
+                    if not self.download_missing_chroot_packages(changed, backups, dir_path, data):
+                        raise
+                    self.chroot.restore_packages(changed, backups)
         except RuntimeError as exc:
             print(f"      Could not clean the chroot: {exc}")
-            return
+            return False
         path.unlink(missing_ok=True)
+        if dir_path is not None:
+            shutil.rmtree(dir_path, ignore_errors=True)
+        return True
 
     def install_build_deps(self) -> None:
         """Check Build-Depends in the clean chroot and install what is missing."""
+        with self.hold_chroot_lock():
+            self._install_build_deps()
+
+    def _install_build_deps(self) -> None:
         if not self.chroot:
             return
         rc, out, err = self.chroot.run(
@@ -732,7 +961,25 @@ class DebianOptimizerAgent:
         specs = parse_dep_specs(match.group(1))
         print(f"      Installing Build-Depends in the chroot: {' '.join(specs)}")
         before = self.save_chroot_baseline() or {}
-        self.chroot.apt_satisfy(specs)
+        self.chroot.apt_update()
+        changes = self.chroot.satisfy_changes(specs)
+        old_versions = {name: before[name] for name in changes if name in before}
+        if old_versions:
+            available = self.chroot.available_versions(sorted(old_versions))
+            missing = [
+                f"{name}={version}" for name, version in sorted(old_versions.items())
+                if version not in available.get(name, set())
+            ]
+            if missing:
+                self.cleanup_chroot_packages()
+                raise RuntimeError(
+                    "Refusing to install Build-Depends: these installed package versions are not "
+                    "in the APT repositories: " + ", ".join(missing)
+                    + ". Cleanup could not restore them after an upgrade. Recreate the chroot or "
+                    "make those versions available in its repositories."
+                )
+        self.backup_chroot_packages(changes)
+        self.chroot.apt_satisfy(specs, update=False)
         after = self.chroot.package_versions()
         added = sorted(set(after) - set(before))
         changed = {
@@ -1452,11 +1699,19 @@ Reply with the diff only."""
         }
 
     def run(self) -> None:
+        with self.hold_chroot_lock():
+            self._run()
+
+    def _run(self) -> None:
         try:
             self.check_host_arch()
             self.prepare_sandbox()
             # Remove packages left by an interrupted run before this run starts.
-            self.cleanup_chroot_packages()
+            if not self.cleanup_chroot_packages():
+                raise RuntimeError(
+                    "Could not remove leftover Build-Depends from the chroot. "
+                    f"Fix the chroot, or clean it and remove {self.chroot_journal_path()}."
+                )
             self.fetch_source()
             self.make_plan()
             self.check_cves()
