@@ -358,6 +358,14 @@ time per check, dirty paths, and tool versions:
 python3 check_releases.py --work-dir /tmp/ryzen-chroot-checks --releases stonking --arch native --report report.json
 ```
 
+The supported list is the `SUPPORTED_RELEASES` table at the top of
+`check_releases.py`. Each row has a codename, a version, and an end-of-life
+month, for example `("stonking", "26.10", "2027-07")`. To add a new Ubuntu
+release, add one row. At its end-of-life month, remove the row. Use the Ubuntu
+releases wiki (`https://wiki.ubuntu.com/Releases`) or the `distro-info-data`
+package as the source. The unit tests fail when a row is past its end-of-life
+month, so CI shows when the table needs an update.
+
 The test step is a gate. After the build, the agent runs the package's own test
 suite on the tuned build. The run counts as a success only when that suite passes.
 A failed test or a missing test suite stops the run and exits with code 1. There is

@@ -20,33 +20,44 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import date
 from pathlib import Path
 
 from check_chroot import tool_versions, write_report
 from ryzen_pkg_agent import CleanChroot, host_deb_arch
 
-# Ubuntu releases supported by this starter (Ubuntu 24.04 and newer, in support).
+# Supported Ubuntu releases: (codename, version, end-of-life month).
+# Add a new release here when it starts, and remove an entry at its end-of-life
+# month. Source: https://wiki.ubuntu.com/Releases and the ubuntu-distro-info
+# data in the distro-info-data package. The unit test fails when an entry is
+# past its end-of-life month.
 SUPPORTED_RELEASES = (
-    ("noble", "24.04 LTS"),
-    ("resolute", "26.04 LTS"),
-    ("stonking", "26.10"),
+    ("noble", "24.04 LTS", "2029-04"),
+    ("resolute", "26.04 LTS", "2031-04"),
+    ("stonking", "26.10", "2027-07"),
 )
 DEFAULT_MIRROR = "http://archive.ubuntu.com/ubuntu"
 
 
+def stale_releases(today: date | None = None) -> list[str]:
+    """Return supported release names that reached their end-of-life month."""
+    month = (today or date.today()).strftime("%Y-%m")
+    return [series for series, _, end_of_life in SUPPORTED_RELEASES if month >= end_of_life]
+
+
 def parse_releases(text: str | None) -> list[str]:
     if not text:
-        return [series for series, _ in SUPPORTED_RELEASES]
-    known = {series for series, _ in SUPPORTED_RELEASES}
+        return [series for series, _, _ in SUPPORTED_RELEASES]
+    known = {series for series, _, _ in SUPPORTED_RELEASES}
     wanted = [part for part in text.replace(",", " ").split() if part]
     unknown = [part for part in wanted if part not in known]
     if unknown:
         raise ValueError(
             "unknown or unsupported release(s): " + ", ".join(unknown)
-            + ". Supported: " + ", ".join(series for series, _ in SUPPORTED_RELEASES)
+            + ". Supported: " + ", ".join(series for series, _, _ in SUPPORTED_RELEASES)
         )
     # Keep the supported order and drop duplicates.
-    return [series for series, _ in SUPPORTED_RELEASES if series in wanted]
+    return [series for series, _, _ in SUPPORTED_RELEASES if series in wanted]
 
 
 def old_chroots(work: Path, arch: str) -> list[Path]:
@@ -54,7 +65,7 @@ def old_chroots(work: Path, arch: str) -> list[Path]:
     base = work / "sysroot"
     if not base.is_dir():
         return []
-    supported = {series for series, _ in SUPPORTED_RELEASES}
+    supported = {series for series, _, _ in SUPPORTED_RELEASES}
     suffix = f"-{arch}"
     old = []
     for path in sorted(base.iterdir()):

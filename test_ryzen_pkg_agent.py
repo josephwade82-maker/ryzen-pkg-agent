@@ -7,6 +7,7 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -340,6 +341,24 @@ class CheckChrootPackagesTest(unittest.TestCase):
         self.assertEqual(check["dirty_paths"], [str(journal)])
         self.assertFalse(check["ok"])
         self.assertIn("python", report["tools"])
+
+
+class CheckReleasesListTest(unittest.TestCase):
+    def test_supported_releases_are_not_past_end_of_life(self):
+        stale = check_releases.stale_releases()
+        self.assertEqual(
+            stale, [],
+            "Remove stale Ubuntu releases from SUPPORTED_RELEASES in check_releases.py "
+            "(source: https://wiki.ubuntu.com/Releases or distro-info-data)",
+        )
+
+    def test_stale_release_is_reported_after_end_of_life(self):
+        self.assertEqual(check_releases.stale_releases(date(2027, 6, 30)), [])
+        self.assertEqual(check_releases.stale_releases(date(2027, 8, 1)), ["stonking"])
+        self.assertEqual(
+            check_releases.stale_releases(date(2031, 4, 1)),
+            ["noble", "resolute", "stonking"],
+        )
 
 
 class CheckReleasesReportTest(unittest.TestCase):
