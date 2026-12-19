@@ -41,7 +41,7 @@ SUPPORTED_RELEASES = (
     ("resolute", "26.04 LTS", "2031-04"),
     ("stonking", "26.10", "2027-07"),
 )
-DEFAULT_MIRROR = "http://archive.ubuntu.com/ubuntu"
+DEFAULT_MIRROR = "https://archive.ubuntu.com/ubuntu"
 RUN_STAMP_RE = re.compile(r"^[0-9]{8}T[0-9]{12}Z$")
 
 

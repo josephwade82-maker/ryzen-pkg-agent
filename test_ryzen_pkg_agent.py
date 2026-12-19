@@ -2,6 +2,7 @@
 """Fast unit tests for pure helpers and journal cleanup in ryzen_pkg_agent."""
 
 import contextlib
+import gzip
 import hashlib
 import io
 import json
@@ -28,6 +29,20 @@ from ryzen_pkg_agent import (
     parse_apt_changes, parse_args, parse_dep_specs, parse_hyperfine_samples, sanitize_flags,
     temporary_apt_source_list,
 )
+
+
+class FakeUrlResponse:
+    def __init__(self, data: bytes):
+        self._file = io.BytesIO(data)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self, size: int = -1) -> bytes:
+        return self._file.read(size)
 
 
 def make_agent(pkg_dir: Path | None = None) -> DebianOptimizerAgent:
@@ -2098,6 +2113,241 @@ class DebootstrapFallbackTest(unittest.TestCase):
             self.assertTrue(chroot.bootstrap(say=lambda *_: None))
         debootstrap.assert_called_once()
         finish.assert_called_once()
+
+
+class ChrootDownloadVerificationTest(unittest.TestCase):
+    def make_chroot(self, tmp):
+        root = Path(tmp.name) / "sysroot" / "resolute-amd64"
+        return CleanChroot(
+            root, "resolute", "http://archive.ubuntu.com/ubuntu", "amd64",
+            Path(tmp.name) / "state",
+        )
+
+    def test_base_image_download_uses_https_and_checksum(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = self.make_chroot(tmp)
+        data = b"fake base tarball"
+        name = "ubuntu-base-26.04-base-amd64.tar.gz"
+        html = f'<a href="{name}">base</a>'.encode()
+        sums = f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode()
+        urls = []
+
+        def fake_urlopen(url, timeout=None):
+            urls.append(url)
+            if url.endswith("/release/"):
+                return FakeUrlResponse(html)
+            if url.endswith("/SHA256SUMS"):
+                return FakeUrlResponse(sums)
+            if url.endswith(name):
+                return FakeUrlResponse(data)
+            raise AssertionError(url)
+
+        with mock.patch("ryzen_pkg_agent.urllib.request.urlopen", side_effect=fake_urlopen), \
+             mock.patch.object(ryzen_pkg_agent, "run", return_value=(0, "", "")), \
+             mock.patch.object(chroot, "_finish_bootstrap") as finish:
+            self.assertTrue(chroot.bootstrap(say=lambda *_: None))
+        self.assertTrue(all(url.startswith("https://") for url in urls))
+        self.assertTrue(any(url.endswith("/SHA256SUMS") for url in urls))
+        finish.assert_called_once()
+
+    def test_base_image_bootstrap_rejects_checksum_mismatch(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = self.make_chroot(tmp)
+        name = "ubuntu-base-26.04-base-amd64.tar.gz"
+        html = f'<a href="{name}">base</a>'.encode()
+        sums = f"{'0' * 64}  {name}\n".encode()
+
+        def fake_urlopen(url, timeout=None):
+            if url.endswith("/release/"):
+                return FakeUrlResponse(html)
+            if url.endswith("/SHA256SUMS"):
+                return FakeUrlResponse(sums)
+            if url.endswith(name):
+                return FakeUrlResponse(b"tampered tarball")
+            raise AssertionError(url)
+
+        with mock.patch("ryzen_pkg_agent.urllib.request.urlopen", side_effect=fake_urlopen), \
+             mock.patch.object(ryzen_pkg_agent, "run") as run_mock, \
+             mock.patch.object(chroot, "_finish_bootstrap") as finish:
+            with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+                chroot.bootstrap(say=lambda *_: None)
+        run_mock.assert_not_called()
+        finish.assert_not_called()
+
+    def _debootstrap_fixture(self, chroot, deb_data: bytes, digest: str):
+        packages = (
+            "Package: debootstrap\nVersion: 1.0.140\n"
+            "Filename: pool/main/d/debootstrap/debootstrap_1.0.140_all.deb\n"
+            f"SHA256: {digest}\n"
+        ).encode()
+        return gzip.compress(packages), packages
+
+    def test_debootstrap_download_uses_https_and_checksum(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = self.make_chroot(tmp)
+        deb_data = b"fake debootstrap package"
+        digest = hashlib.sha256(deb_data).hexdigest()
+        packages_gz, _ = self._debootstrap_fixture(chroot, deb_data, digest)
+        urls = []
+
+        def fake_urlopen(url, timeout=None):
+            urls.append(url)
+            if url.endswith("/Packages.gz"):
+                return FakeUrlResponse(packages_gz)
+            if url.endswith("/debootstrap_1.0.140_all.deb"):
+                return FakeUrlResponse(deb_data)
+            raise AssertionError(url)
+
+        def fake_run(cmd, **kwargs):
+            self.assertEqual(cmd[:2], ["dpkg-deb", "-x"])
+            extract = Path(cmd[3])
+            (extract / "usr" / "sbin").mkdir(parents=True)
+            (extract / "usr" / "sbin" / "debootstrap").write_text("#!/bin/sh\n")
+            (extract / "usr" / "share" / "debootstrap").mkdir(parents=True)
+            return 0, "", ""
+
+        with mock.patch("ryzen_pkg_agent.urllib.request.urlopen", side_effect=fake_urlopen), \
+             mock.patch.object(ryzen_pkg_agent, "run", side_effect=fake_run):
+            script, db_dir = chroot._debootstrap_from_mirror(say=lambda *_: None)
+        self.assertTrue(all(url.startswith("https://") for url in urls))
+        self.assertTrue(script.is_file())
+        self.assertTrue(db_dir.is_dir())
+
+    def test_debootstrap_rejects_checksum_mismatch(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = self.make_chroot(tmp)
+        deb_data = b"tampered debootstrap package"
+        packages_gz, _ = self._debootstrap_fixture(chroot, deb_data, "0" * 64)
+
+        def fake_urlopen(url, timeout=None):
+            if url.endswith("/Packages.gz"):
+                return FakeUrlResponse(packages_gz)
+            if url.endswith("/debootstrap_1.0.140_all.deb"):
+                return FakeUrlResponse(deb_data)
+            raise AssertionError(url)
+
+        with mock.patch("ryzen_pkg_agent.urllib.request.urlopen", side_effect=fake_urlopen), \
+             mock.patch.object(ryzen_pkg_agent, "run") as run_mock:
+            with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+                chroot._debootstrap_from_mirror(say=lambda *_: None)
+        run_mock.assert_not_called()
+
+    def test_debootstrap_info_accepts_real_sha512_only_entry(self):
+        packages_text = (
+            "Package: debootstrap\n"
+            "Priority: extra\n"
+            "Section: admin\n"
+            "Architecture: all\n"
+            "Version: 1.0.144ubuntu1\n"
+            "Filename: pool/main/d/debootstrap/debootstrap_1.0.144ubuntu1_all.deb\n"
+            "Size: 48654\n"
+            "SHA512: 0cda1bf03080d4feba74e701195d9d891f4acca54ad560caebff501037979320b25c554ebdb23ccd92c72d11c11d1cc489099ffd72d6e9d741e0c3326f1b5669\n"
+            "Description: Bootstrap a basic Debian system\n"
+        )
+        self.assertEqual(
+            ryzen_pkg_agent.debootstrap_package_info(packages_text),
+            (
+                "pool/main/d/debootstrap/debootstrap_1.0.144ubuntu1_all.deb",
+                "0cda1bf03080d4feba74e701195d9d891f4acca54ad560caebff501037979320b25c554ebdb23ccd92c72d11c11d1cc489099ffd72d6e9d741e0c3326f1b5669",
+            ),
+        )
+
+    def test_debootstrap_download_verifies_real_sha512_metadata(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = self.make_chroot(tmp)
+        deb_data = b"fake debootstrap package"
+        digest = hashlib.sha512(deb_data).hexdigest()
+        packages = (
+            "Package: debootstrap\nVersion: 1.0.144ubuntu1\n"
+            "Filename: pool/main/d/debootstrap/debootstrap_1.0.144ubuntu1_all.deb\n"
+            f"SHA512: {digest}\n"
+        ).encode()
+        packages_gz = gzip.compress(packages)
+
+        def fake_urlopen(url, timeout=None):
+            if url.endswith("/Packages.gz"):
+                return FakeUrlResponse(packages_gz)
+            if url.endswith("/debootstrap_1.0.144ubuntu1_all.deb"):
+                return FakeUrlResponse(deb_data)
+            raise AssertionError(url)
+
+        def fake_run(cmd, **kwargs):
+            self.assertEqual(cmd[:2], ["dpkg-deb", "-x"])
+            extract = Path(cmd[3])
+            (extract / "usr" / "sbin").mkdir(parents=True)
+            (extract / "usr" / "sbin" / "debootstrap").write_text("#!/bin/sh\n")
+            (extract / "usr" / "share" / "debootstrap").mkdir(parents=True)
+            return 0, "", ""
+
+        with mock.patch("ryzen_pkg_agent.urllib.request.urlopen", side_effect=fake_urlopen), \
+             mock.patch("ryzen_pkg_agent.run", side_effect=fake_run):
+            script, db_dir = chroot._debootstrap_from_mirror(say=lambda *_: None)
+        self.assertTrue(script.is_file())
+        self.assertTrue(db_dir.is_dir())
+
+    def test_debootstrap_command_uses_https_without_skipping_gpg(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = self.make_chroot(tmp)
+        script = chroot.state_dir / "debootstrap-root" / "usr" / "sbin" / "debootstrap"
+        db_dir = chroot.state_dir / "debootstrap-root" / "usr" / "share" / "debootstrap"
+        script.parent.mkdir(parents=True)
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
+        db_dir.mkdir(parents=True)
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return 0, "", ""
+
+        chroot.use_preload = False
+        with mock.patch.object(chroot, "_debootstrap_from_mirror", return_value=(script, db_dir)), \
+             mock.patch.object(chroot, "_unshare", return_value=[]), \
+             mock.patch.object(chroot, "_prepare_devices"), \
+             mock.patch("ryzen_pkg_agent.run", side_effect=fake_run), \
+             mock.patch.object(chroot, "run", return_value=(0, "", "")):
+            chroot._bootstrap_debootstrap(say=lambda *_: None)
+        cmd = calls[0]
+        self.assertNotIn("--no-check-gpg", cmd)
+        self.assertEqual(cmd[-1], "https://archive.ubuntu.com/ubuntu")
+
+    def test_chroot_apt_sources_use_https(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = self.make_chroot(tmp)
+        (chroot.root / "etc" / "apt").mkdir(parents=True)
+        chroot._write_config()
+        text = (chroot.root / "etc" / "apt" / "sources.list").read_text(encoding="utf-8")
+        self.assertNotIn("http://", text)
+        self.assertIn(
+            "deb https://archive.ubuntu.com/ubuntu resolute main universe restricted multiverse", text
+        )
+        self.assertIn(
+            "deb-src https://security.ubuntu.com/ubuntu resolute-security main universe restricted multiverse",
+            text,
+        )
+
+    def test_checksum_from_sums_parses_star_and_dot_slash(self):
+        digest = "a" * 64
+        text = f"{digest} *ubuntu-base-26.04-base-amd64.tar.gz\n"
+        self.assertEqual(
+            ryzen_pkg_agent.checksum_from_sums(text, "ubuntu-base-26.04-base-amd64.tar.gz"),
+            digest,
+        )
+        self.assertIsNone(ryzen_pkg_agent.checksum_from_sums(text, "other.tar.gz"))
+        real = (
+            "ff50c868fa972e956b6406d7efc6e3e47746247f5b301a7c29465e609788c3fc *ubuntu-base-26.10-base-amd64.tar.gz\n"
+            "8b7ea4ed71a92873f7f4e260a3defe0d9ed85cb69c0155b12414208f79fa0f2d *ubuntu-base-26.10-base-arm64.tar.gz\n"
+        )
+        self.assertEqual(
+            ryzen_pkg_agent.checksum_from_sums(real, "ubuntu-base-26.10-base-amd64.tar.gz"),
+            "ff50c868fa972e956b6406d7efc6e3e47746247f5b301a7c29465e609788c3fc",
+        )
 
 
 class LaunchpadFallbackCheckTest(unittest.TestCase):

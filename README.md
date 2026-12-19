@@ -107,7 +107,7 @@ packaging tool changes that offline CI cannot see.
 | `--profile-tool` | `auto` | Profile tool: `auto` uses EECS-NTNU pperf (`sampler`) then Linux `perf` fallback; `sampler` or `perf` forces one; `off` skips profiling. |
 | `--sandbox` | `chroot` | `chroot` builds in a clean chroot; `host` builds on the host (not clean). `RYZEN_SANDBOX` sets the default. |
 | `--sysroot DIR` | `WORK_DIR/sysroot/<release>-<arch>` | Clean chroot directory. Reused when it exists. |
-| `--mirror URL` | `http://archive.ubuntu.com/ubuntu` | Ubuntu mirror for the clean chroot and the temporary source list. |
+| `--mirror URL` | `https://archive.ubuntu.com/ubuntu` | Ubuntu mirror for the clean chroot and the temporary source list. |
 
 Each run writes `plan.json`, `build-*.log`, `tests.log`, `bench-*.json`, `state.json` and `provenance.json` in `WORK_DIR/<package>/`.
 `state.json` has `tuned` (`true`, `false`, or `null`), `stages.tests`, and the `stages.flags` details.
@@ -144,7 +144,7 @@ that list, the APT package lists and the APT cache in a temporary directory and
 passes their paths to `apt-get` with `-o` options. It does not change
 `/etc/apt`, needs no root, and removes the temporary directory after the fetch.
 The list uses this host's release codename and the `--mirror` URL (default
-`http://archive.ubuntu.com/ubuntu`). The `fetch` stage in `state.json` records
+`https://archive.ubuntu.com/ubuntu`). The `fetch` stage in `state.json` records
 `method: apt` or `method: apt-temp-sources`.
 
 To skip APT, pass a local unpacked source directory with `--source-dir DIR`.

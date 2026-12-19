@@ -265,6 +265,15 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def sha512_file(path: Path) -> str:
+    """Return the SHA-512 checksum of a file."""
+    digest = hashlib.sha512()
+    with Path(path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 REDACTED = "[REDACTED]"
 CACHE_SCHEMA = 1
 DEFAULT_CACHE_KEEP = 3
@@ -309,6 +318,31 @@ def clean_host_env() -> dict[str, str]:
     for name in SECRET_ENV_NAMES:
         env.pop(name, None)
     return env
+
+
+def require_https_url(url: str) -> str:
+    """Return url as HTTPS, or raise RuntimeError for an unsafe scheme."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme == "http" and parts.netloc:
+        return urllib.parse.urlunsplit(parts._replace(scheme="https"))
+    if parts.scheme != "https" or not parts.netloc:
+        raise RuntimeError(f"Refusing to download from a non-HTTPS URL: {url}")
+    return url
+
+
+def checksum_from_sums(text: str, filename: str) -> str | None:
+    """Return the SHA-256 checksum for filename from a SHA256SUMS file."""
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 2:
+            continue
+        digest = parts[0].lower()
+        name = parts[-1].lstrip("*")
+        if name.startswith("./"):
+            name = name[2:]
+        if name == filename and re.fullmatch(r"[0-9a-f]{64}", digest):
+            return digest
+    return None
 
 
 def secret_values() -> list[str]:
@@ -528,7 +562,8 @@ def host_release() -> str:
 def temporary_apt_source_list(series: str, mirror: str) -> str:
     """Return deb-src lines for a temporary APT source list."""
     mirror = mirror.rstrip("/")
-    security = "http://security.ubuntu.com/ubuntu" if "archive.ubuntu.com" in mirror else mirror
+    scheme = urllib.parse.urlsplit(mirror).scheme or "http"
+    security = f"{scheme}://security.ubuntu.com/ubuntu" if "archive.ubuntu.com" in mirror else mirror
     lines = []
     for base, dist in ((mirror, series), (mirror, series + "-updates"),
                        (security, series + "-security")):
@@ -734,16 +769,37 @@ class ChrootLock:
                         os.close(fd)
 
 
-def debootstrap_package_file(packages_text: str) -> str | None:
-    """Return the pool path of the debootstrap .deb in a Packages file."""
+def _packages_fields(packages_text: str):
     for stanza in packages_text.split("\n\n"):
         fields = {}
         for line in stanza.splitlines():
             if ":" in line and not line.startswith(" "):
                 key, value = line.split(":", 1)
                 fields[key.strip()] = value.strip()
+        if fields:
+            yield fields
+
+
+def debootstrap_package_file(packages_text: str) -> str | None:
+    """Return the pool path of the debootstrap .deb in a Packages file."""
+    for fields in _packages_fields(packages_text):
         if fields.get("Package") == "debootstrap" and fields.get("Filename"):
             return fields["Filename"]
+    return None
+
+
+def debootstrap_package_info(packages_text: str) -> tuple[str, str] | None:
+    """Return (pool path, checksum) of the debootstrap .deb in a Packages file."""
+    for fields in _packages_fields(packages_text):
+        if fields.get("Package") != "debootstrap":
+            continue
+        filename = fields.get("Filename")
+        if not filename:
+            continue
+        for field, length in (("SHA256", 64), ("SHA512", 128)):
+            digest = (fields.get(field) or "").lower()
+            if re.fullmatch(r"[0-9a-f]{%d}" % length, digest):
+                return filename, digest
     return None
 
 
@@ -870,13 +926,30 @@ class CleanChroot:
         latest = max(names, key=version_key)
         return base + latest
 
+    def _base_image_checksum(self, url: str) -> str:
+        """Fetch SHA256SUMS over HTTPS and return the checksum for this image."""
+        sums_url = require_https_url(url.rsplit("/", 1)[0] + "/SHA256SUMS")
+        try:
+            with urllib.request.urlopen(sums_url, timeout=60) as resp:
+                text = resp.read().decode("utf-8", "replace")
+        except (urllib.error.URLError, OSError) as exc:
+            raise RuntimeError(
+                f"Could not download Ubuntu base image checksums from {sums_url}: {exc}"
+            ) from exc
+        filename = url.rsplit("/", 1)[-1]
+        digest = checksum_from_sums(text, filename)
+        if not digest:
+            raise RuntimeError(f"No SHA-256 checksum for {filename} in {sums_url}")
+        return digest
+
     def _write_config(self) -> None:
         apt_dir = self.root / "etc" / "apt"
         (apt_dir / "sources.list.d" / "ubuntu.sources").unlink(missing_ok=True)
-        security = "http://security.ubuntu.com/ubuntu" if "archive.ubuntu.com" in self.mirror else self.mirror
+        mirror = require_https_url(self.mirror)
+        security = "https://security.ubuntu.com/ubuntu" if "archive.ubuntu.com" in mirror else mirror
         lines = []
         for kind in ("deb", "deb-src"):
-            for base, dist in ((self.mirror, self.series), (self.mirror, self.series + "-updates"),
+            for base, dist in ((mirror, self.series), (mirror, self.series + "-updates"),
                                (security, self.series + "-security")):
                 lines.append(f"{kind} {base} {dist} main universe restricted multiverse")
         (apt_dir / "sources.list").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -934,20 +1007,24 @@ class CleanChroot:
         if script.is_file() and db_dir.is_dir():
             return script, db_dir
         say("      Downloading debootstrap from the mirror ...")
-        filename = None
+        mirror = require_https_url(self.mirror)
+        package = None
         for dist in (self.series, self.series + "-updates"):
-            url = f"{self.mirror}/dists/{dist}/main/binary-{self.arch}/Packages.gz"
+            url = f"{mirror}/dists/{dist}/main/binary-{self.arch}/Packages.gz"
             try:
                 with urllib.request.urlopen(url, timeout=60) as resp:
                     data = gzip.decompress(resp.read())
             except (urllib.error.URLError, OSError, gzip.BadGzipFile):
                 continue
-            filename = debootstrap_package_file(data.decode("utf-8", "replace"))
-            if filename:
+            package = debootstrap_package_info(data.decode("utf-8", "replace"))
+            if package:
                 break
-        if not filename:
-            raise RuntimeError(f"Could not find the debootstrap package on {self.mirror} for {self.series}")
-        deb_url = f"{self.mirror}/{filename.lstrip('/')}"
+        if not package:
+            raise RuntimeError(
+                f"Could not find debootstrap with a SHA-256 checksum on {mirror} for {self.series}"
+            )
+        filename, expected = package
+        deb_url = f"{mirror}/{filename.lstrip('/')}"
         deb = self.state_dir / "debootstrap.deb"
         self.state_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -955,6 +1032,18 @@ class CleanChroot:
                 shutil.copyfileobj(resp, fh)
         except (urllib.error.URLError, OSError) as exc:
             raise RuntimeError(f"Could not download debootstrap from {deb_url}: {exc}") from exc
+        if len(expected) == 64:
+            actual = sha256_file(deb)
+            label = "SHA-256"
+        else:
+            actual = sha512_file(deb)
+            label = "SHA-512"
+        if actual != expected:
+            deb.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"debootstrap {label} checksum mismatch for {deb_url}: "
+                f"expected {expected}, got {actual}"
+            )
         if extract.exists():
             shutil.rmtree(extract)
         rc, out, err = run(["dpkg-deb", "-x", str(deb), str(extract)])
@@ -972,10 +1061,11 @@ class CleanChroot:
         if self.root.exists():
             shutil.rmtree(self.root)
         self.root.mkdir(parents=True)
+        mirror = require_https_url(self.mirror)
         cmd = self._unshare() + [
             "env", "TAR_OPTIONS=--no-same-owner", f"DEBOOTSTRAP_DIR={db_dir}",
-            str(script), "--no-check-gpg", "--foreign", "--variant=minbase",
-            f"--arch={self.arch}", self.series, str(self.root), self.mirror,
+            str(script), "--foreign", "--variant=minbase",
+            f"--arch={self.arch}", self.series, str(self.root), mirror,
         ]
         rc, out, err = run(cmd)
         if rc != 0:
@@ -1020,7 +1110,8 @@ class CleanChroot:
             return False
         say(f"      Creating clean chroot at {self.root} ...")
         try:
-            url = self._base_image_url()
+            url = require_https_url(self._base_image_url())
+            expected_sha256 = self._base_image_checksum(url)
         except RuntimeError as exc:
             if not self.series:
                 raise
@@ -1037,6 +1128,13 @@ class CleanChroot:
                 shutil.copyfileobj(resp, fh)
         except (urllib.error.URLError, OSError) as exc:
             raise RuntimeError(f"Could not download the Ubuntu base image: {exc}") from exc
+        actual_sha256 = sha256_file(tarball)
+        if actual_sha256 != expected_sha256:
+            tarball.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Ubuntu base image checksum mismatch for {url.rsplit('/', 1)[-1]}: "
+                f"expected {expected_sha256}, got {actual_sha256}"
+            )
         if self.root.exists():
             shutil.rmtree(self.root)
         self.root.mkdir(parents=True)
@@ -2322,7 +2420,7 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
             "Create it with: sudo mmdebstrap --variant=buildd "
             "--components=main,universe --include=gcc,make,ccache,dpkg-dev "
             f"--skip=output/dev {dist} {shlex.quote(str(target))} "
-            "http://archive.ubuntu.com/ubuntu. Or use --builder dpkg."
+            "https://archive.ubuntu.com/ubuntu. Or use --builder dpkg."
         )
 
     def build_command(self, env: dict[str, str]) -> tuple[list[str], dict[str, str]]:
@@ -3303,7 +3401,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     )
     parser.add_argument("--sysroot", help="clean chroot directory (default: <work-dir>/sysroot/<release>-<arch>)")
     parser.add_argument(
-        "--mirror", default="http://archive.ubuntu.com/ubuntu",
+        "--mirror", default="https://archive.ubuntu.com/ubuntu",
         help="Ubuntu mirror for the clean chroot and temporary source list",
     )
     args = parser.parse_args(argv)
