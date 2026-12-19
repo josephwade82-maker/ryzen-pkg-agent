@@ -1,0 +1,23 @@
+name: Weekly release check
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run real release check
+        run: >-
+          sudo env PYTHONDONTWRITEBYTECODE=1 python3 check_releases.py
+          --work-dir /tmp/ryzen-weekly-release-check
+          --releases stonking
+          --arch native
+          --report /tmp/ryzen-weekly-release-report.json

@@ -70,6 +70,13 @@ the image entry point with `--help`, so image build breaks show up in CI. The
 `2.0.0` binaries and a tiny compiled C program. If a binary download fails, the
 job prints a warning and skips that version without failing the workflow.
 
+`.github/workflows/weekly-release.yml` runs every Monday at 03:17 UTC and can
+also be started by hand with `workflow_dispatch`. It runs
+`check_releases.py --releases stonking --arch native` as root. This builds a
+fresh clean chroot from the real Ubuntu downloads and runs all chroot checks,
+including the Launchpad fallback download. This catches upstream mirror,
+package, and download changes that offline CI cannot see.
+
 ## Options
 
 | Option | Default | Meaning |
