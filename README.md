@@ -103,6 +103,8 @@ When a run finishes all stages, `provenance.json` lists what went into the built
 - `build_flags`: compiler, linker, and Rust flags, linker choice, plan, and PGO details;
 - `benchmark`: the recorded benchmark result, or `null` when no benchmark ran.
 
+Successful builds, passing tests, and completed benchmarks are cached under `WORK_DIR/cache/<package>/<build-key>/`. The build key covers the fetched and patched source tree, plan, build flags, target arch, and PGO workload. Test entries also include the test command, and benchmark entries include the command, run count, pinned CPU, stock binary, and hyperfine version. On the next run with the same inputs, the agent prints a cache hit and reuses the build, test result, and benchmark result. A late failure after those stages therefore does not force a full rerun. Fetch, plan, and CVE stages still run before the cache check. Remove `WORK_DIR/cache` to force fresh builds and tests.
+
 The agent replaces the value of `LLM_API_KEY` with `[REDACTED]` in state files, logs, error output, reports, provenance manifests, and captured subprocess output.
 
 ## Source fetching

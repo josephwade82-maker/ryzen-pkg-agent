@@ -228,6 +228,38 @@ def sha256_file(path: Path) -> str:
 
 
 REDACTED = "[REDACTED]"
+CACHE_SCHEMA = 1
+
+
+def source_tree_hash(root: Path) -> str:
+    """Hash file contents, paths, and symlinks in a source tree."""
+    root = Path(root)
+    digest = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(root):
+        base = Path(dirpath)
+        for name in sorted(dirnames):
+            path = base / name
+            if path.is_symlink():
+                rel = path.relative_to(root).as_posix().encode("utf-8", "surrogateescape")
+                digest.update(b"L\0" + rel + b"\0")
+                digest.update(os.readlink(path).encode("utf-8", "surrogateescape") + b"\0")
+        dirnames[:] = sorted(
+            name for name in dirnames
+            if name != ".git" and not (base / name).is_symlink()
+        )
+        for name in sorted(filenames):
+            path = base / name
+            rel = path.relative_to(root).as_posix().encode("utf-8", "surrogateescape")
+            if path.is_symlink():
+                digest.update(b"L\0" + rel + b"\0")
+                digest.update(os.readlink(path).encode("utf-8", "surrogateescape") + b"\0")
+            elif path.is_file():
+                digest.update(b"F\0" + rel + b"\0")
+                with path.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                digest.update(b"\0")
+    return digest.hexdigest()
 
 
 def secret_values() -> list[str]:
@@ -1017,6 +1049,7 @@ class DebianOptimizerAgent:
         self.linker_flag = ""
         self.success_log: Path | None = None
         self.extract_dir: Path | None = None
+        self._build_cache_key: str | None = None
         self.state: dict = {
             "package": self.pkg,
             "arch": self.arch,
@@ -1060,6 +1093,249 @@ class DebianOptimizerAgent:
         (self.pkg_work / "state.json").write_text(
             self.redacted_json(self.state), encoding="utf-8"
         )
+
+    def cache_root(self) -> Path:
+        return self.work / "cache" / self.pkg
+
+    def build_cache_key(self) -> str:
+        payload = {
+            "schema": CACHE_SCHEMA,
+            "package": self.pkg,
+            "arch": self.arch,
+            "source_version": self.source_version(),
+            "source_hash": source_tree_hash(self.pkg_dir),
+            "plan": self.plan,
+            "linker_flag": self.linker_flag,
+            "build_vars": self.build_vars(),
+            "pgo_workload": getattr(self.args, "pgo_workload", None),
+        }
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+    def restore_build_cache(self, key: str) -> bool:
+        entry = self.cache_root() / key / "build"
+        meta_path = entry / "meta.json"
+        source_dir = entry / "source"
+        debs_dir = entry / "debs"
+        if not meta_path.is_file() or not source_dir.is_dir() or not debs_dir.is_dir():
+            return False
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if (not isinstance(meta, dict) or meta.get("schema") != CACHE_SCHEMA
+                or meta.get("key") != key):
+            return False
+        debs = sorted(debs_dir.glob("*.deb"))
+        if not debs:
+            return False
+        try:
+            if self.pkg_dir.exists():
+                shutil.rmtree(self.pkg_dir)
+            shutil.copytree(source_dir, self.pkg_dir, symlinks=True)
+            for deb in debs:
+                shutil.copy2(deb, self.pkg_work / deb.name)
+            patches_dir = entry / "patches"
+            if patches_dir.is_dir():
+                for patch in sorted(patches_dir.iterdir()):
+                    if patch.is_file():
+                        shutil.copy2(patch, self.pkg_work / patch.name)
+            log_name = meta.get("build_log") or "build-1.log"
+            cached_log = entry / "build.log"
+            if cached_log.is_file():
+                self.success_log = self.pkg_work / log_name
+                shutil.copy2(cached_log, self.success_log)
+            build_state = {
+                "ok": True, "attempts": meta.get("attempts", 1),
+                "cached": True, "cache_key": key,
+            }
+            if meta.get("pgo"):
+                build_state["pgo"] = True
+            self.state.setdefault("stages", {})["build"] = build_state
+            print(f"      Build cache hit: {len(debs)} .deb file(s), key {key[:12]}")
+            return True
+        except OSError as exc:
+            print(f"      Build cache could not be restored: {exc}")
+            return False
+
+    def save_build_cache(self, key: str) -> None:
+        debs = sorted(self.pkg_work.glob("*.deb"))
+        if not debs or not self.pkg_dir or not self.pkg_dir.is_dir():
+            return
+        cache_dir = self.cache_root() / key
+        entry = cache_dir / "build"
+        tmp = cache_dir / f".build-tmp-{os.getpid()}"
+        try:
+            if tmp.exists():
+                shutil.rmtree(tmp)
+            (tmp / "debs").mkdir(parents=True)
+            for deb in debs:
+                shutil.copy2(deb, tmp / "debs" / deb.name)
+            shutil.copytree(self.pkg_dir, tmp / "source", symlinks=True)
+            patches = sorted(self.pkg_work.glob("ai_fix_*.patch"))
+            if patches:
+                (tmp / "patches").mkdir()
+                for patch in patches:
+                    shutil.copy2(patch, tmp / "patches" / patch.name)
+            build_state = self.state.get("stages", {}).get("build", {})
+            meta = {
+                "schema": CACHE_SCHEMA,
+                "key": key,
+                "package": self.pkg,
+                "arch": self.arch,
+                "source_version": self.source_version(),
+                "attempts": build_state.get("attempts", 1),
+                "pgo": bool(build_state.get("pgo")),
+            }
+            if self.success_log and self.success_log.is_file():
+                shutil.copy2(self.success_log, tmp / "build.log")
+                meta["build_log"] = self.success_log.name
+            (tmp / "meta.json").write_text(self.redacted_json(meta), encoding="utf-8")
+            if entry.exists():
+                shutil.rmtree(entry)
+            tmp.replace(entry)
+            print(f"      Build cache saved: key {key[:12]}")
+        except OSError as exc:
+            shutil.rmtree(tmp, ignore_errors=True)
+            print(f"      warning: could not save build cache: {exc}")
+
+    def tests_cache_key(self, build_key: str) -> str:
+        payload = {
+            "schema": CACHE_SCHEMA,
+            "build_key": build_key,
+            "test_cmd": getattr(self.args, "test_cmd", None),
+            "deb_build_options": self.build_vars().get("DEB_BUILD_OPTIONS", "")
+            .replace(" nocheck", "").strip(),
+        }
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+    def restore_test_cache(self, build_key: str, test_key: str) -> bool:
+        entry = self.cache_root() / build_key / "tests" / test_key
+        result_path = entry / "result.json"
+        if not result_path.is_file():
+            return False
+        try:
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            return False
+        logs_dir = entry / "logs"
+        try:
+            for run in result.get("runs", []):
+                if isinstance(run, dict):
+                    old = Path(str(run.get("log", "")))
+                    if old.name:
+                        dest = self.pkg_work / old.name
+                        if (logs_dir / old.name).is_file():
+                            shutil.copy2(logs_dir / old.name, dest)
+                        run["log"] = str(dest)
+            old = Path(str(result.get("log", "")))
+            if old.name:
+                dest = self.pkg_work / old.name
+                if (logs_dir / old.name).is_file():
+                    shutil.copy2(logs_dir / old.name, dest)
+                result["log"] = str(dest)
+            result["cached"] = True
+            result["cache_key"] = test_key
+            self.state.setdefault("stages", {})["tests"] = result
+            print(f"      Tests cache hit: key {test_key[:12]}")
+            return True
+        except OSError as exc:
+            print(f"      Tests cache could not be restored: {exc}")
+            return False
+
+    def save_test_cache(self, build_key: str, test_key: str, result: dict) -> None:
+        cache_dir = self.cache_root() / build_key / "tests"
+        entry = cache_dir / test_key
+        tmp = cache_dir / f".{test_key}.tmp-{os.getpid()}"
+        try:
+            if tmp.exists():
+                shutil.rmtree(tmp)
+            logs_dir = tmp / "logs"
+            logs_dir.mkdir(parents=True)
+            copied = set()
+            for run in result.get("runs", []):
+                if not isinstance(run, dict):
+                    continue
+                path = Path(str(run.get("log", "")))
+                if path.is_file() and path.name not in copied:
+                    shutil.copy2(path, logs_dir / path.name)
+                    copied.add(path.name)
+            final = Path(str(result.get("log", "")))
+            if final.is_file() and final.name not in copied:
+                shutil.copy2(final, logs_dir / final.name)
+            saved = {k: v for k, v in result.items() if k not in ("cached", "cache_key")}
+            (tmp / "result.json").write_text(self.redacted_json(saved), encoding="utf-8")
+            if entry.exists():
+                shutil.rmtree(entry)
+            tmp.replace(entry)
+            print(f"      Tests cache saved: key {test_key[:12]}")
+        except OSError as exc:
+            shutil.rmtree(tmp, ignore_errors=True)
+            print(f"      warning: could not save tests cache: {exc}")
+
+    def benchmark_cache_key(self, build_key: str, cmd: str, runs: int,
+                            pinned_cpu: int | None, stock_version: str,
+                            hyperfine_version: str | None, stock_sha256: str | None) -> str:
+        payload = {
+            "schema": CACHE_SCHEMA,
+            "build_key": build_key,
+            "command": cmd,
+            "runs": runs,
+            "pinned_cpu": pinned_cpu,
+            "stock_version": stock_version,
+            "hyperfine_version": hyperfine_version,
+            "stock_sha256": stock_sha256,
+        }
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+    def restore_benchmark_cache(self, build_key: str, bench_key: str) -> bool:
+        entry = self.cache_root() / build_key / "benchmark" / bench_key
+        result_path = entry / "result.json"
+        bench_json = entry / "bench.json"
+        if not result_path.is_file() or not bench_json.is_file():
+            return False
+        try:
+            stage = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if (not isinstance(stage, dict) or stage.get("error")
+                or not stage.get("verdict")):
+            return False
+        try:
+            out_json = self.pkg_work / "bench.json"
+            shutil.copy2(bench_json, out_json)
+        except OSError as exc:
+            print(f"      Benchmark cache could not be restored: {exc}")
+            return False
+        stage["hyperfine_json"] = str(out_json)
+        stage["cached"] = True
+        stage["cache_key"] = bench_key
+        self.state.setdefault("stages", {})["benchmark"] = stage
+        print(f"      Benchmark cache hit: key {bench_key[:12]}")
+        return True
+
+    def save_benchmark_cache(self, build_key: str, bench_key: str,
+                             stage: dict, out_json: Path) -> None:
+        if not out_json.is_file():
+            return
+        cache_dir = self.cache_root() / build_key / "benchmark"
+        entry = cache_dir / bench_key
+        tmp = cache_dir / f".{bench_key}.tmp-{os.getpid()}"
+        try:
+            if tmp.exists():
+                shutil.rmtree(tmp)
+            tmp.mkdir(parents=True)
+            shutil.copy2(out_json, tmp / "bench.json")
+            saved = {k: v for k, v in stage.items() if k not in ("cached", "cache_key")}
+            (tmp / "result.json").write_text(self.redacted_json(saved), encoding="utf-8")
+            if entry.exists():
+                shutil.rmtree(entry)
+            tmp.replace(entry)
+            print(f"      Benchmark cache saved: key {bench_key[:12]}")
+        except OSError as exc:
+            shutil.rmtree(tmp, ignore_errors=True)
+            print(f"      warning: could not save benchmark cache: {exc}")
 
     def system_path(self) -> str:
         return os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
@@ -1837,6 +2113,13 @@ Reply with the diff only."""
 
     def run_tests(self) -> None:
         print("[5/7] Running the package's test suite on the tuned build...")
+        test_key = None
+        if self._build_cache_key:
+            test_key = self.tests_cache_key(self._build_cache_key)
+            if self.restore_test_cache(self._build_cache_key, test_key):
+                return
+            if not self.state.get("stages", {}).get("build_deps", {}).get("ok"):
+                self.install_build_deps()
         if self.args.test_cmd:
             cmd, cwd = shlex.split(self.args.test_cmd), self.pkg_dir
             check_output = False
@@ -1887,7 +2170,10 @@ Reply with the diff only."""
         if len(runs) > 1:
             result["flaky"] = passed
         self.state["stages"]["tests"] = result
-        if not passed:
+        if passed:
+            if test_key and self._build_cache_key:
+                self.save_test_cache(self._build_cache_key, test_key, result)
+        else:
             self.save_state()
 
     # --- stage 6: flag check, artifacts ---------------------------
@@ -2151,6 +2437,20 @@ Reply with the diff only."""
         tuned_cmd = f"PATH={shlex.quote(prefix)}:\"$PATH\" {cmd}"
         out_json = self.pkg_work / "bench.json"
         pin_prefix, pinned_cpu = benchmark_pin_command()
+        bench_key = None
+        if self._build_cache_key:
+            rc, out, err = run(["hyperfine", "--version"])
+            hf_version = (out or err).strip() if rc == 0 else None
+            try:
+                stock_sha = sha256_file(Path(stock_exe))
+            except OSError:
+                stock_sha = None
+            bench_key = self.benchmark_cache_key(
+                self._build_cache_key, cmd, self.args.benchmark_runs, pinned_cpu,
+                stock_version, hf_version, stock_sha,
+            )
+            if self.restore_benchmark_cache(self._build_cache_key, bench_key):
+                return
         if pinned_cpu is not None:
             print(f"      CPU pinning: taskset -c {pinned_cpu} (one CPU).")
         else:
@@ -2206,7 +2506,7 @@ Reply with the diff only."""
                 f"      Noisy result: the median gap ({gap:.2f} ms) is inside the noise "
                 f"({result['noise_seconds'] * 1000:.2f} ms)."
             )
-        self.state["stages"]["benchmark"] = {
+        stage = {
             "command": cmd,
             "stock_version": stock_version,
             "tuned_version": tuned_version,
@@ -2231,6 +2531,9 @@ Reply with the diff only."""
             "pinned_cpu": pinned_cpu,
             "hyperfine_json": str(out_json),
         }
+        self.state["stages"]["benchmark"] = stage
+        if bench_key and self._build_cache_key:
+            self.save_benchmark_cache(self._build_cache_key, bench_key, stage, out_json)
 
     # --- main ----------------------------------------------------------------
     def check_host_arch(self) -> None:
@@ -2288,10 +2591,13 @@ Reply with the diff only."""
             self.fetch_source()
             self.make_plan()
             self.check_cves()
-            if self.args.pgo_workload:
-                self.build_pgo()
-            else:
-                self.build_with_repair()
+            self._build_cache_key = self.build_cache_key()
+            if not self.restore_build_cache(self._build_cache_key):
+                if self.args.pgo_workload:
+                    self.build_pgo()
+                else:
+                    self.build_with_repair()
+                self.save_build_cache(self._build_cache_key)
             self.run_tests()
             # Tests gate the result: the build is not a success unless the suite passed.
             tests = self.state["stages"].get("tests", {})

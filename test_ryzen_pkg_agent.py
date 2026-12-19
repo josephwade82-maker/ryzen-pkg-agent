@@ -722,6 +722,107 @@ class SecretRedactionTest(unittest.TestCase):
         self.assertEqual(json.loads(text)["checks"][0]["dirty_paths"], ["/tmp/[REDACTED]"])
 
 
+class StageCacheTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.work = self.root / "work"
+        self.pkg_work = self.work / "demo"
+        self.pkg_dir = self.pkg_work / "demo-1.0"
+        (self.pkg_dir / "debian").mkdir(parents=True)
+        (self.pkg_dir / "debian" / "changelog").write_text(
+            "demo (1.0) noble; urgency=low\n", encoding="utf-8"
+        )
+        (self.pkg_dir / "main.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        self.agent = make_agent(self.pkg_dir)
+        self.agent.pkg = "demo"
+        self.agent.arch = "native"
+        self.agent.host = "Test Host"
+        self.agent.work = self.work
+        self.agent.pkg_work = self.pkg_work
+        self.agent.llm = SimpleNamespace(key="")
+        self.agent.args = parse_args(["--package", "demo", "--sandbox", "host"])
+        self.agent.plan = dict(ryzen_pkg_agent.DEFAULT_PLAN)
+        self.agent.linker_flag = ""
+        self.agent.success_log = None
+        self.agent.state = {"stages": {}}
+        self.agent._build_cache_key = None
+
+    def test_build_cache_roundtrip_and_source_change_invalidates_key(self):
+        key = self.agent.build_cache_key()
+        (self.pkg_dir / "built.o").write_bytes(b"built object")
+        deb = self.pkg_work / "demo_1.0_amd64.deb"
+        deb.write_bytes(b"debdata")
+        patch = self.pkg_work / "ai_fix_1.patch"
+        patch.write_text("repair diff\n", encoding="utf-8")
+        log = self.pkg_work / "build-2.log"
+        log.write_text("build ok\n", encoding="utf-8")
+        self.agent.success_log = log
+        self.agent.state["stages"]["build"] = {"ok": True, "attempts": 2}
+        self.agent.save_build_cache(key)
+
+        shutil.rmtree(self.pkg_work)
+        self.pkg_work.mkdir()
+        self.pkg_dir.mkdir()
+        (self.pkg_dir / "main.c").write_text("fresh source\n", encoding="utf-8")
+        self.agent.success_log = None
+        self.agent.state = {"stages": {}}
+        self.assertTrue(self.agent.restore_build_cache(key))
+        self.assertTrue((self.pkg_work / deb.name).is_file())
+        self.assertTrue((self.pkg_dir / "built.o").is_file())
+        self.assertTrue((self.pkg_work / patch.name).is_file())
+        self.assertTrue((self.pkg_work / "build-2.log").is_file())
+        self.assertEqual(self.agent.success_log, self.pkg_work / "build-2.log")
+        build = self.agent.state["stages"]["build"]
+        self.assertTrue(build["cached"])
+        self.assertEqual(build["attempts"], 2)
+
+        key2 = self.agent.build_cache_key()
+        (self.pkg_dir / "main.c").write_text("changed source\n", encoding="utf-8")
+        self.assertNotEqual(self.agent.build_cache_key(), key2)
+
+    def test_tests_cache_roundtrip(self):
+        build_key = "a" * 64
+        test_key = self.agent.tests_cache_key(build_key)
+        log = self.pkg_work / "tests.log"
+        log.write_text("ok 1\n", encoding="utf-8")
+        result = {
+            "ok": True, "command": ["make", "check"], "directory": str(self.pkg_dir),
+            "log": str(log),
+            "runs": [{"attempt": 1, "ok": True, "reason": "tests ran",
+                      "exit_code": 0, "log": str(log)}],
+        }
+        self.agent.save_test_cache(build_key, test_key, result)
+        shutil.rmtree(self.pkg_work)
+        self.pkg_work.mkdir()
+        self.assertTrue(self.agent.restore_test_cache(build_key, test_key))
+        tests = self.agent.state["stages"]["tests"]
+        self.assertTrue(tests["cached"])
+        self.assertTrue(tests["ok"])
+        self.assertEqual(Path(tests["log"]), self.pkg_work / "tests.log")
+        self.assertEqual((self.pkg_work / "tests.log").read_text(encoding="utf-8"), "ok 1\n")
+
+    def test_benchmark_cache_roundtrip(self):
+        build_key = "b" * 64
+        bench_key = self.agent.benchmark_cache_key(
+            build_key, "demo", 6, 2, "demo 1.0", "hyperfine 2.0.0", "c" * 64
+        )
+        out_json = self.pkg_work / "bench.json"
+        out_json.write_text('{"results": []}\n', encoding="utf-8")
+        stage = {"command": "demo", "verdict": "faster", "reliable": True,
+                 "runs": 6, "hyperfine_json": str(out_json)}
+        self.agent.save_benchmark_cache(build_key, bench_key, stage, out_json)
+        shutil.rmtree(self.pkg_work)
+        self.pkg_work.mkdir()
+        self.assertTrue(self.agent.restore_benchmark_cache(build_key, bench_key))
+        cached = self.agent.state["stages"]["benchmark"]
+        self.assertTrue(cached["cached"])
+        self.assertEqual(cached["verdict"], "faster")
+        self.assertEqual(Path(cached["hyperfine_json"]), self.pkg_work / "bench.json")
+        self.assertTrue((self.pkg_work / "bench.json").is_file())
+
+
 class BenchmarkOptionsTest(unittest.TestCase):
     def test_benchmark_runs_default_and_custom(self):
         self.assertEqual(parse_args(["--package", "gawk"]).benchmark_runs, 10)

@@ -101,6 +101,9 @@ import sys
 from pathlib import Path
 
 args = sys.argv[1:]
+if args == ["--version"]:
+    print("hyperfine 2.0.0-fake")
+    sys.exit(0)
 commands = {}
 for i, token in enumerate(args):
     if token == "-n" and i + 2 < len(args):
@@ -209,6 +212,9 @@ def run_pipeline(work: Path, argv: list[str], fixture: Path) -> tuple[DebianOpti
     (cache / "debian-security-tracker.json").write_text("{}\n", encoding="utf-8")
 
     def fetch_source() -> None:
+        if agent.pkg_work.exists():
+            shutil.rmtree(agent.pkg_work)
+        agent.pkg_work.mkdir(parents=True, exist_ok=True)
         shutil.copytree(fixture, agent.pkg_work / fixture.name)
         agent.pkg_dir = agent.pkg_work / fixture.name
         agent.state["stages"]["fetch"] = {"dir": str(agent.pkg_dir)}
@@ -330,6 +336,26 @@ def main() -> int:
         require(saved.get("tuned") is True and saved["stages"].get("benchmark", {}).get("verdict") == "faster",
                 "state.json does not hold the final pipeline result")
 
+        # Resume with the same inputs: build, tests, and benchmark must come from cache.
+        args_file.unlink()
+        server.requests.clear()
+        with mock.patch.dict(os.environ, env):
+            agent_resume, output_resume, error_resume = run_pipeline(work / "pipeline", argv, fixture)
+        require(error_resume is None, f"resume pipeline failed: {error_resume}")
+        require("Done." in output_resume, "resume pipeline did not print Done")
+        require(server.requests == ["plan"],
+                f"resume pipeline called the LLM for more than the plan: {server.requests}")
+        resume_stages = agent_resume.state["stages"]
+        require(resume_stages.get("build", {}).get("cached") is True
+                and resume_stages.get("build", {}).get("ok") is True,
+                f"build was not restored from cache: {resume_stages.get('build')}")
+        require(resume_stages.get("tests", {}).get("cached") is True
+                and resume_stages.get("tests", {}).get("ok") is True,
+                f"tests were not restored from cache: {resume_stages.get('tests')}")
+        require(resume_stages.get("benchmark", {}).get("cached") is True
+                and resume_stages.get("benchmark", {}).get("verdict") == "faster",
+                f"benchmark was not restored from cache: {resume_stages.get('benchmark')}")
+        require(not args_file.exists(), "cached benchmark still ran real hyperfine")
     except Exception as exc:
         message = str(exc) if isinstance(exc, CheckFailure) else f"{type(exc).__name__}: {exc}"
         print(f"FAIL: {message}")
@@ -347,6 +373,7 @@ def main() -> int:
     print(f"tests: {tests.get('command')} passed")
     print(f"flags: {flags.get('reason')}")
     print(f"benchmark: stock vs tuned, verdict {bench.get('verdict')}")
+    print("resume: build, tests, and benchmark came from cache with unchanged inputs")
     print(f"provenance: {len(artifacts)} artifact(s), checksum and metadata recorded")
     print(f"PASS: full pipeline finished offline with a fake LLM. Work dir: {work}")
     return 0
