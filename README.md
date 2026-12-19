@@ -27,6 +27,7 @@ use **Ubuntu 26.04 LTS** instead. The scripts also work there (GCC 15.2, LLVM 21
 | `check_launchpad_fallback.py` | Self-check: cleanup restores an old package version with a real Launchpad download when APT no longer offers it. |
 | `check_chroot.py` | Self-check runner: runs the test gate, full pipeline, CVE sandbox, Build-Depends cleanup, and Launchpad fallback checks in order. |
 | `check_benchmark_real.py` | Benchmark check: runs the agent benchmark with a real `hyperfine` binary and a tiny compiled C program. |
+| `verify_provenance.py` | Checks a built `.deb` against `provenance.json` and prints the review details. |
 | `check_releases.py` | Release check runner: builds or reuses a chroot for each supported Ubuntu release and runs `check_chroot.py` on each one. |
 
 Python 3.10+ is enough. The code uses the standard library only, so there is no `pip install` step.
@@ -102,6 +103,17 @@ When a run finishes all stages, `provenance.json` lists what went into the built
 - `cve_patches`: applied patch names, official patch sources, and local patch names;
 - `build_flags`: compiler, linker, and Rust flags, linker choice, plan, and PGO details;
 - `benchmark`: the recorded benchmark result, or `null` when no benchmark ran.
+
+Check a built or downloaded `.deb` against `provenance.json` with:
+
+```bash
+python3 verify_provenance.py WORK_DIR/<package>/<file>.deb --provenance WORK_DIR/<package>/provenance.json
+```
+
+The command verifies the SHA-256 checksum, package name, version, and
+architecture. On success it prints the applied CVE patches, build flags, and
+benchmark result for review. If `--provenance` is omitted, it reads
+`provenance.json` next to the `.deb` file.
 
 Successful builds, passing tests, and completed benchmarks are cached under `WORK_DIR/cache/<package>/<build-key>/`. The build key covers the fetched and patched source tree, plan, build flags, target arch, and PGO workload. Test entries also include the test command, and benchmark entries include the command, run count, pinned CPU, stock binary, and hyperfine version. On the next run with the same inputs, the agent prints a cache hit and reuses the build, test result, and benchmark result. A late failure after those stages therefore does not force a full rerun. Fetch, plan, and CVE stages still run before the cache check. Remove `WORK_DIR/cache` to force fresh builds and tests.
 

@@ -21,6 +21,7 @@ import check_launchpad_fallback as lp
 import check_releases
 import cve_patch
 import ryzen_pkg_agent
+import verify_provenance
 from ryzen_pkg_agent import (
     ChrootLock, CleanChroot, DebianOptimizerAgent, benchmark_pin_command, compare_samples,
     debootstrap_package_file, launchpad_deb_url_allowed, median_confidence_range,
@@ -1643,6 +1644,107 @@ class DownloadOldDebTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.chroot.download_old_deb("zlib1g", "1:1.3", self.dest)
         self.assertFalse((self.dest / "zlib1g_1.3_amd64.deb.part").exists())
+
+
+class VerifyProvenanceTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.deb = self.root / "demo_1.0_amd64.deb"
+        self.deb.write_bytes(b"debdata")
+        sha = hashlib.sha256(b"debdata").hexdigest()
+        self.manifest = {
+            "schema": 1,
+            "package": "demo",
+            "source_version": "1.0",
+            "arch": "amd64",
+            "artifacts": [{"filename": self.deb.name, "sha256": sha, "size": 7,
+                           "package": "demo", "version": "1.0", "architecture": "amd64"}],
+            "cve_patches": {
+                "applied": ["CVE-2026-1", "local-fix.patch"],
+                "official": [{"cve": "CVE-2026-1", "source": "debian", "patches": ["a.patch"]}],
+                "local": [{"name": "local-fix.patch", "message": "Fix build"}],
+            },
+            "build_flags": {
+                "arch": "native", "cflags": "-O3 -march=native -fno-plt",
+                "ldflags": "-Wl,-z,now", "linker": "mold",
+                "plan": {"extra_cflags": "-fno-plt"},
+            },
+            "benchmark": {
+                "command": "demo", "verdict": "faster", "reliable": True,
+                "noisy": False, "change_percent": -10.0, "runs": 6,
+                "pinned_cpu": 2, "stock_version": "demo 1.0",
+                "tuned_version": "demo 1.0", "stock_median_seconds": 0.003,
+                "tuned_median_seconds": 0.0027, "error": None,
+            },
+        }
+        self.manifest_path = self.root / "provenance.json"
+        self.write_manifest()
+
+    def write_manifest(self):
+        self.manifest_path.write_text(json.dumps(self.manifest), encoding="utf-8")
+
+    def run_main(self, args, metadata=None):
+        meta = metadata or {"Package": "demo", "Version": "1.0", "Architecture": "amd64"}
+        out = f"Package: {meta['Package']}\nVersion: {meta['Version']}\nArchitecture: {meta['Architecture']}\n"
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(verify_provenance, "run", return_value=(0, out, "")), \
+             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = verify_provenance.main(args)
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    def test_success_prints_checksum_cve_flags_and_benchmark(self):
+        rc, out, err = self.run_main([str(self.deb)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertIn("OK: demo_1.0_amd64.deb", out)
+        self.assertIn("PASS:", out)
+        self.assertIn("CVE-2026-1", out)
+        self.assertIn("local-fix.patch", out)
+        self.assertIn("cflags: -O3 -march=native -fno-plt", out)
+        self.assertIn("plan.extra_cflags: -fno-plt", out)
+        self.assertIn("verdict: faster", out)
+        self.assertIn("stock_median_seconds: 3.00 ms", out)
+        self.assertIn("tuned_median_seconds: 2.70 ms", out)
+
+    def test_provenance_flag_and_positional_path_work(self):
+        other = self.root / "other.json"
+        other.write_text(self.manifest_path.read_text(encoding="utf-8"), encoding="utf-8")
+        self.manifest_path.unlink()
+        rc, out, _ = self.run_main([str(self.deb), "--provenance", str(other)])
+        self.assertEqual(rc, 0)
+        self.assertIn("PASS:", out)
+        rc, out, _ = self.run_main([str(self.deb), str(other)])
+        self.assertEqual(rc, 0)
+        self.assertIn("PASS:", out)
+
+    def test_bad_checksum_and_version_fail(self):
+        self.manifest["artifacts"][0]["sha256"] = "0" * 64
+        self.manifest["artifacts"][0]["version"] = "9.9"
+        self.write_manifest()
+        rc, out, _ = self.run_main([str(self.deb)])
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL: checksum mismatch", out)
+        self.assertIn("FAIL: version mismatch", out)
+        self.assertNotIn("PASS:", out)
+
+    def test_package_and_architecture_mismatches_fail(self):
+        self.manifest["artifacts"][0]["package"] = "other"
+        self.manifest["artifacts"][0]["architecture"] = "arm64"
+        self.write_manifest()
+        rc, out, _ = self.run_main([str(self.deb)])
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL: package mismatch", out)
+        self.assertIn("FAIL: architecture mismatch", out)
+
+    def test_unlisted_deb_fails(self):
+        other = self.root / "other_1.0_amd64.deb"
+        other.write_bytes(b"other")
+        rc, out, err = self.run_main([str(other)])
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        self.assertIn("is not listed in the manifest", err)
 
 
 if __name__ == "__main__":
