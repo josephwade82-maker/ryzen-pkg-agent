@@ -1156,22 +1156,72 @@ class DebianOptimizerAgent:
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
+    def drop_corrupt_build_cache(self, key: str, reason: str) -> None:
+        """Remove a corrupt build cache key so the build runs again."""
+        key_dir = self.cache_root() / key
+        print(f"      Build cache entry {key[:12]} is corrupt ({reason}); removing it.")
+        try:
+            if key_dir.exists():
+                shutil.rmtree(key_dir)
+        except OSError as exc:
+            print(f"      warning: could not remove corrupt build cache: {exc}")
+
+    def build_cache_is_valid(self, key: str, entry: Path, meta: dict) -> tuple[bool, str]:
+        """Check cached build files against the saved checksums."""
+        checksums = meta.get("checksums")
+        source_hash = meta.get("source_hash")
+        if (not isinstance(checksums, dict) or not checksums
+                or not isinstance(source_hash, str) or not source_hash):
+            return False, "missing checksums"
+        for rel, expected in checksums.items():
+            if not isinstance(rel, str) or not isinstance(expected, str):
+                return False, "invalid checksum metadata"
+            rel_path = Path(rel)
+            if rel_path.is_absolute() or ".." in rel_path.parts:
+                return False, "invalid cached file path"
+            path = entry / rel_path
+            if not path.is_file() or sha256_file(path) != expected:
+                return False, f"checksum mismatch for {rel}"
+        for path in entry.rglob("*"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(entry).as_posix()
+            if rel == "meta.json" or rel.startswith("source/"):
+                continue
+            if rel not in checksums:
+                return False, f"unexpected cached file {rel}"
+        source_dir = entry / "source"
+        if not source_dir.is_dir() or source_tree_hash(source_dir) != source_hash:
+            return False, "source tree checksum mismatch"
+        return True, ""
+
     def restore_build_cache(self, key: str) -> bool:
-        entry = self.cache_root() / key / "build"
+        key_dir = self.cache_root() / key
+        entry = key_dir / "build"
         meta_path = entry / "meta.json"
         source_dir = entry / "source"
         debs_dir = entry / "debs"
+        if not key_dir.exists():
+            return False
         if not meta_path.is_file() or not source_dir.is_dir() or not debs_dir.is_dir():
+            self.drop_corrupt_build_cache(key, "missing cached files")
             return False
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            self.drop_corrupt_build_cache(key, "unreadable metadata")
             return False
         if (not isinstance(meta, dict) or meta.get("schema") != CACHE_SCHEMA
                 or meta.get("key") != key):
+            self.drop_corrupt_build_cache(key, "wrong cache metadata")
             return False
         debs = sorted(debs_dir.glob("*.deb"))
         if not debs:
+            self.drop_corrupt_build_cache(key, "no cached packages")
+            return False
+        valid, reason = self.build_cache_is_valid(key, entry, meta)
+        if not valid:
+            self.drop_corrupt_build_cache(key, reason)
             return False
         try:
             if self.pkg_dir.exists():
@@ -1213,14 +1263,17 @@ class DebianOptimizerAgent:
             if tmp.exists():
                 shutil.rmtree(tmp)
             (tmp / "debs").mkdir(parents=True)
+            checksums = {}
             for deb in debs:
                 shutil.copy2(deb, tmp / "debs" / deb.name)
+                checksums[f"debs/{deb.name}"] = sha256_file(deb)
             shutil.copytree(self.pkg_dir, tmp / "source", symlinks=True)
             patches = sorted(self.pkg_work.glob("ai_fix_*.patch"))
             if patches:
                 (tmp / "patches").mkdir()
                 for patch in patches:
                     shutil.copy2(patch, tmp / "patches" / patch.name)
+                    checksums[f"patches/{patch.name}"] = sha256_file(patch)
             build_state = self.state.get("stages", {}).get("build", {})
             meta = {
                 "schema": CACHE_SCHEMA,
@@ -1230,10 +1283,13 @@ class DebianOptimizerAgent:
                 "source_version": self.source_version(),
                 "attempts": build_state.get("attempts", 1),
                 "pgo": bool(build_state.get("pgo")),
+                "source_hash": source_tree_hash(self.pkg_dir),
+                "checksums": checksums,
             }
             if self.success_log and self.success_log.is_file():
                 shutil.copy2(self.success_log, tmp / "build.log")
                 meta["build_log"] = self.success_log.name
+                checksums["build.log"] = sha256_file(tmp / "build.log")
             (tmp / "meta.json").write_text(self.redacted_json(meta), encoding="utf-8")
             if entry.exists():
                 shutil.rmtree(entry)

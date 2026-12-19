@@ -824,6 +824,25 @@ class StageCacheTest(unittest.TestCase):
                                return_value={"gcc": "13.2", "sbuild": "0.92"}):
             self.assertNotEqual(self.agent.build_cache_key(), base)
 
+    def test_build_cache_rejects_corrupt_package_and_removes_entry(self):
+        key = self.agent.build_cache_key()
+        deb = self.pkg_work / "demo_1.0_amd64.deb"
+        deb.write_bytes(b"debdata")
+        self.agent.save_build_cache(key)
+        cached_deb = self.agent.cache_root() / key / "build" / "debs" / deb.name
+        cached_deb.write_bytes(b"corrupt")
+        self.assertFalse(self.agent.restore_build_cache(key))
+        self.assertFalse((self.agent.cache_root() / key).exists())
+
+    def test_build_cache_rejects_corrupt_source_and_removes_entry(self):
+        key = self.agent.build_cache_key()
+        (self.pkg_work / "demo_1.0_amd64.deb").write_bytes(b"debdata")
+        self.agent.save_build_cache(key)
+        cached_source = self.agent.cache_root() / key / "build" / "source" / "main.c"
+        cached_source.write_text("corrupt source\n", encoding="utf-8")
+        self.assertFalse(self.agent.restore_build_cache(key))
+        self.assertFalse((self.agent.cache_root() / key).exists())
+
     def test_build_cache_prunes_old_keys(self):
         self.agent.args = parse_args([
             "--package", "demo", "--sandbox", "host", "--cache-keep", "2"
