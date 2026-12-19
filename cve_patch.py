@@ -188,13 +188,37 @@ def sort_versions(versions) -> list[str]:
 def load_tracker(cache_dir: Path, max_age: float = 6 * 3600) -> dict:
     cache_dir.mkdir(parents=True, exist_ok=True)
     path = cache_dir / CACHE_NAME
-    if not (path.is_file() and time.time() - path.stat().st_mtime < max_age):
-        data = http_get(TRACKER_JSON, timeout=180)
-        if data is not None:
-            path.write_bytes(data)
-        elif not path.is_file():
-            raise OSError("could not download the Debian security tracker data")
-    return json.loads(path.read_text(encoding="utf-8"))
+    cached = None
+    fresh = False
+    if path.is_file():
+        try:
+            cached_data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(cached_data, dict):
+                cached = cached_data
+                fresh = time.time() - path.stat().st_mtime < max_age
+        except (OSError, ValueError):
+            cached = None
+    if cached is not None and fresh:
+        return cached
+    data = http_get(TRACKER_JSON, timeout=180)
+    if data is not None:
+        try:
+            tracker = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            tracker = None
+        if isinstance(tracker, dict):
+            tmp = path.with_name(path.name + ".tmp")
+            try:
+                tmp.write_bytes(data)
+                tmp.replace(path)
+            finally:
+                tmp.unlink(missing_ok=True)
+            return tracker
+    if cached is not None:
+        return cached
+    if data is None:
+        raise OSError("could not download the Debian security tracker data")
+    raise OSError("could not parse the Debian security tracker data")
 
 
 def debian_release() -> str | None:
@@ -228,12 +252,17 @@ def open_cves(pkg: str, version: str, tracker: dict, release: str | None = None)
         info = entries[cve] or {}
         releases = info.get("releases") or {}
         selected = [releases[wanted]] if wanted and wanted in releases else list(releases.values())
-        fixed = [
-            rel.get("fixed_version")
-            for rel in selected
-            if rel.get("status") == "resolved" and rel.get("fixed_version") not in (None, "", "0")
-        ]
-        if any(dpkg_compare(version, "ge", fv) for fv in fixed):
+        fixed = []
+        unresolved = False
+        for rel in selected:
+            rel = rel or {}
+            fv = rel.get("fixed_version")
+            if rel.get("status") == "resolved" and fv not in (None, "", "0"):
+                fixed.append(fv)
+            else:
+                unresolved = True
+        if (selected and not unresolved
+                and all(dpkg_compare(version, "ge", fv) for fv in fixed)):
             continue
         newer = sort_versions([fv for fv in fixed if dpkg_compare(fv, "gt", version)])
         out.append({
@@ -627,20 +656,25 @@ def auto_patch(pkg_dir: Path, pkg: str, version: str, series: str, cache_dir: Pa
             "notes": [], "fixed_version": item["fixed_version"],
         }
         for source, patches in groups.items():
-            applied, already, notes = [], 0, []
+            applied, already, failed, notes = [], 0, 0, []
             for name, text in patches:
                 ok, msg = apply_text(pkg_dir, text, name, register=quilt, runner=runner)
                 if not ok:
+                    failed += 1
                     notes.append(f"{name}: {msg}")
                 elif msg == "already applied":
                     already += 1
                 else:
                     applied.append(msg)
-            if applied:
-                result.update(status="applied", source=source, patches=applied, notes=notes)
+            succeeded = len(applied) + already
+            if failed == 0 and succeeded:
+                if applied:
+                    result.update(status="applied", source=source, patches=applied, notes=notes)
+                else:
+                    result.update(status="already-applied", source=source, patches=[], notes=notes)
                 break
-            if already:
-                result.update(status="already-applied", source=source, patches=[], notes=notes)
+            if succeeded and failed:
+                result.update(status="partial", source=source, patches=applied, notes=notes)
                 break
             result["notes"] = notes
         if result["status"] == "no-patch" and groups:

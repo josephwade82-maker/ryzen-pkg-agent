@@ -2076,6 +2076,11 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
                 print(f"      {item['cve']}: applied patch from {item['source']}")
             elif item["status"] == "already-applied":
                 print(f"      {item['cve']}: already fixed in the source tree ({item['source']})")
+            elif item["status"] == "partial":
+                print(
+                    f"      {item['cve']}: only some official patches from {item['source']} "
+                    "applied; review by hand"
+                )
             elif item["status"] == "conflict":
                 print(f"      {item['cve']}: official patch does not apply cleanly to {version}; skipped")
             else:
@@ -2086,7 +2091,9 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
             {k: item[k] for k in ("cve", "status", "source", "patches", "fixed_version")}
             for item in results
         ]
-        official_applied = [item["cve"] for item in results if item["status"] == "applied"]
+        official_applied = [
+            item["cve"] for item in results if item["status"] in ("applied", "partial")
+        ]
         local_applied = [name for name, ok, _ in local if ok]
         applied = official_applied + local_applied
         self.state["cve_patched"] = bool(applied)
@@ -2618,9 +2625,9 @@ Reply with the diff only."""
             raise RuntimeError(f"No .deb files found in {self.pkg_work} for the provenance manifest")
 
         official_cves = [
-            {k: item.get(k) for k in ("cve", "source", "patches", "fixed_version")}
+            {k: item.get(k) for k in ("cve", "status", "source", "patches", "fixed_version")}
             for item in stages.get("cves", [])
-            if isinstance(item, dict) and item.get("status") == "applied"
+            if isinstance(item, dict) and item.get("status") in ("applied", "partial")
         ]
         local_cves = [
             {"name": item.get("name"), "message": item.get("message")}

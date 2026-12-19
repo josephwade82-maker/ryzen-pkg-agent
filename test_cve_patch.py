@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Tests for cve_patch.auto_patch with the network calls stubbed."""
 
+import json
+import os
 import socket
 import tempfile
 import unittest
@@ -62,6 +64,31 @@ class AutoPatchUbuntuLookupTest(unittest.TestCase):
         self.assertEqual(calls, {"lookup": 0, "tar": 0, "parse": 0})
 
 
+class TrackerCacheTest(unittest.TestCase):
+    def test_bad_download_does_not_overwrite_valid_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            path = cache_dir / cve_patch.CACHE_NAME
+            old_data = {"demo": {"CVE-2024-0001": {"releases": {}}}}
+            old_text = json.dumps(old_data)
+            path.write_text(old_text, encoding="utf-8")
+            old_time = 1_000_000
+            os.utime(path, (old_time, old_time))
+            with mock.patch.object(cve_patch, "http_get", return_value=b"{bad json") as get_mock:
+                tracker = cve_patch.load_tracker(cache_dir, max_age=10)
+            get_mock.assert_called_once()
+            self.assertEqual(tracker, old_data)
+            self.assertEqual(path.read_text(encoding="utf-8"), old_text)
+
+    def test_bad_download_without_cache_raises_oserror(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            with mock.patch.object(cve_patch, "http_get", return_value=b"not json"):
+                with self.assertRaises(OSError):
+                    cve_patch.load_tracker(cache_dir)
+            self.assertFalse((cache_dir / cve_patch.CACHE_NAME).exists())
+
+
 class OpenCvesReleaseTest(unittest.TestCase):
     TRACKER = {
         "demo": {
@@ -91,6 +118,15 @@ class OpenCvesReleaseTest(unittest.TestCase):
 
     def test_unknown_release_falls_back_to_all_releases(self):
         results = cve_patch.open_cves("demo", "2.0-1", self.TRACKER, release="noble")
+        self.assertEqual([r["cve"] for r in results], ["CVE-2024-0001"])
+        self.assertIsNone(results[0]["fixed_version"])
+
+    def test_unknown_release_all_resolved_below_version_is_fixed(self):
+        tracker = {"demo": {"CVE-2024-0001": {"releases": {
+            "bookworm": {"status": "resolved", "fixed_version": "1.0-1"},
+            "trixie": {"status": "resolved", "fixed_version": "1.5-1"},
+        }}}}
+        results = cve_patch.open_cves("demo", "2.0-1", tracker, release="noble")
         self.assertEqual(results, [])
 
     def test_debian_release_reads_codename(self):
@@ -122,6 +158,39 @@ class CveStageSkipTest(unittest.TestCase):
             self.assertEqual(agent.state["stages"]["cves"], [])
             self.assertEqual(agent.state["stages"]["cve_gate"], {"applied": []})
             self.assertFalse(agent.state["cve_patched"])
+
+
+class PartialPatchGroupTest(unittest.TestCase):
+    def test_partial_group_is_not_reported_as_applied(self):
+        tracker = {"demo": {"CVE-2024-0001": {"releases": {
+            "trixie": {"status": "resolved", "fixed_version": "2.0-1"},
+        }}}}
+        patches = [
+            ("CVE-2024-0001-a.patch", "patch a"),
+            ("CVE-2024-0001-b.patch", "patch b"),
+        ]
+        results_seq = [
+            (True, "applied (-p1)"),
+            (False, "does not apply cleanly"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg_dir = Path(tmp) / "demo-1.0"
+            pkg_dir.mkdir()
+            with (
+                mock.patch.object(cve_patch, "load_tracker", return_value=tracker),
+                mock.patch.object(cve_patch, "debian_debian_tar", return_value=b"tar"),
+                mock.patch.object(cve_patch, "patches_from_debian_tar", return_value=(patches, "")),
+                mock.patch.object(cve_patch, "upstream_patch_urls", return_value=[]),
+                mock.patch.object(cve_patch, "apply_text", side_effect=results_seq),
+            ):
+                results = cve_patch.auto_patch(
+                    pkg_dir, "demo", "1.0-1", "", Path(tmp) / "cache", say=lambda _: None
+                )
+        result = results[0]
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["source"], "Debian 2.0-1 packaging")
+        self.assertEqual(len(result["patches"]), 1)
+        self.assertTrue(any("CVE-2024-0001-b.patch" in note for note in result["notes"]))
 
 
 class UpstreamUrlTest(unittest.TestCase):
