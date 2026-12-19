@@ -1013,7 +1013,8 @@ class DebianOptimizerAgent:
             print("      Build-Depends: all met in the clean chroot.")
             self.state["stages"]["build_deps"] = {"ok": True, "installed": []}
             return
-        match = re.search(r"Unmet build dependencies:\s*(.+)", out + "\n" + err)
+        # dpkg 1.22 on noble prints "Unmet", newer dpkg prints "unmet".
+        match = re.search(r"Unmet build dependencies:\s*(.+)", out + "\n" + err, re.IGNORECASE)
         if not match:
             raise RuntimeError("dpkg-checkbuilddeps failed in the chroot:\n" + tail(err or out, 1500))
         specs = parse_dep_specs(match.group(1))
