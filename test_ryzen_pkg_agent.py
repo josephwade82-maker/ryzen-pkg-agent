@@ -1158,6 +1158,22 @@ class PackagingToolsTest(unittest.TestCase):
         self.assertTrue((self.root / "repo" / "conf" / "distributions").is_file())
         self.assertTrue(Path(stage["log"]).is_file())
 
+    def test_reprepro_prints_log_when_publish_fails(self):
+        deb = self.pkg_work / "demo_1.0_amd64.deb"
+        deb.write_bytes(b"debdata")
+        self.agent.args.repo_dir = str(self.root / "repo")
+        output = io.StringIO()
+        with mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value="/usr/bin/reprepro"), \
+             mock.patch.object(ryzen_pkg_agent, "run",
+                               return_value=(1, "", "No section given for 'demo', skipping.")), \
+             contextlib.redirect_stdout(output):
+            self.agent.publish_repository()
+        stage = self.agent.state["stages"]["repo"]
+        self.assertFalse(stage["ok"])
+        log_text = Path(stage["log"]).read_text(encoding="utf-8")
+        self.assertIn("No section given for 'demo', skipping.", log_text)
+        self.assertIn("No section given for 'demo', skipping.", output.getvalue())
+
     def test_reprepro_skips_when_missing(self):
         (self.pkg_work / "demo_1.0_amd64.deb").write_bytes(b"debdata")
         self.agent.args.repo_dir = str(self.root / "repo")
