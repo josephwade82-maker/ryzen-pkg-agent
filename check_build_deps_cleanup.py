@@ -141,15 +141,20 @@ def check_journal(journal: Path, baseline: dict[str, str], label: str) -> None:
 
 def rescue_cleanup(work: Path, sysroot: str | None) -> None:
     """Remove test packages from the chroot if the check failed part way."""
-    fresh = make_agent(work, sysroot)
-    if not fresh.chroot or not fresh.chroot.exists():
-        return
-    journal = fresh.chroot_journal_path()
-    if journal and journal.exists():
+    try:
+        fresh = make_agent(work, sysroot)
+        if not fresh.chroot or not fresh.chroot.exists():
+            return
+        journal = fresh.chroot_journal_path()
+        if not journal or not journal.exists():
+            print("rescue cleanup: no journal to clean")
+            return
         ok = fresh.cleanup_chroot_packages()
         after = fresh.chroot.package_versions()
         left = [pkg for pkg in TEST_PACKAGES if pkg in after]
         print(f"rescue cleanup: ok={ok}, journal={journal.exists()}, test packages left={left}")
+    except Exception as exc:
+        print(f"rescue cleanup failed: {type(exc).__name__}: {exc}")
 
 
 def run_failed_install_case(work: Path, sysroot: str | None, baseline: dict[str, str],
@@ -191,12 +196,13 @@ def run_killed_install_case(work: Path, sysroot: str | None, baseline: dict[str,
     agent = make_agent(work, sysroot)
     status = agent.chroot.root / "var/lib/dpkg/status"
     log_path = work / "worker.log"
-    proc = subprocess.Popen(
-        [sys.executable, "-c", WORKER, str(Path(__file__).resolve().parent), str(work),
-         str(agent.chroot.root)],
-        stdout=open(log_path, "w", encoding="utf-8"), stderr=subprocess.STDOUT,
-        start_new_session=True, env=os.environ.copy(),
-    )
+    with open(log_path, "w", encoding="utf-8") as log_file:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", WORKER, str(Path(__file__).resolve().parent), str(work),
+             str(agent.chroot.root)],
+            stdout=log_file, stderr=subprocess.STDOUT,
+            start_new_session=True, env=os.environ.copy(),
+        )
     killed = False
     seen_satisfy = False
     try:
@@ -208,8 +214,11 @@ def run_killed_install_case(work: Path, sysroot: str | None, baseline: dict[str,
             if any("apt-get" in cmd and "satisfy" in cmd for cmd in commands):
                 seen_satisfy = True
                 if status_has_package(status, TEST_PACKAGES):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    killed = True
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        killed = True
+                    except ProcessLookupError:
+                        pass
                     break
             time.sleep(0.01)
         if not killed:
@@ -280,8 +289,9 @@ def main() -> int:
         run_failed_install_case(work, args.sysroot, baseline, journal, backup_dir)
         run_killed_install_case(work, args.sysroot, baseline, journal, backup_dir, args.timeout)
         check_clean(baseline, agent.chroot.package_versions(), journal, backup_dir, "final check")
-    except CheckFailure as exc:
-        print(f"FAIL: {exc}")
+    except Exception as exc:
+        message = str(exc) if isinstance(exc, CheckFailure) else f"{type(exc).__name__}: {exc}"
+        print(f"FAIL: {message}")
         rescue_cleanup(work, args.sysroot)
         return 1
 
