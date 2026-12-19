@@ -216,6 +216,90 @@ def tail(text: str, size: int = 4000) -> str:
     return text if len(text) <= size else "...\n" + text[-size:]
 
 
+REDACTED = "[REDACTED]"
+
+
+def secret_values() -> list[str]:
+    value = os.environ.get("LLM_API_KEY", "")
+    return [value] if value else []
+
+
+def _secret_list(extra_values=None) -> list[str]:
+    values = set(secret_values())
+    if callable(extra_values):
+        try:
+            extra_values = extra_values()
+        except Exception:
+            extra_values = []
+    if isinstance(extra_values, str):
+        extra_values = [extra_values]
+    for value in extra_values or ():
+        if isinstance(value, str) and value:
+            values.add(value)
+    return sorted(values, key=len, reverse=True)
+
+
+def redact_secrets(text: str, extra_values=None) -> str:
+    """Replace the LLM API key and any extra secrets with [REDACTED]."""
+    if not isinstance(text, str):
+        text = str(text)
+    for secret in _secret_list(extra_values):
+        text = text.replace(secret, REDACTED)
+    return text
+
+
+def redact_data(value, extra_values=None):
+    """Recursively redact secrets in strings, lists, and dictionaries."""
+    secrets = _secret_list(extra_values)
+
+    def walk(item):
+        if isinstance(item, str):
+            for secret in secrets:
+                item = item.replace(secret, REDACTED)
+            return item
+        if isinstance(item, dict):
+            return {
+                (walk(key) if isinstance(key, str) else key): walk(val)
+                for key, val in item.items()
+            }
+        if isinstance(item, (list, tuple)):
+            return [walk(val) for val in item]
+        return item
+
+    return walk(value)
+
+
+class _RedactingStream:
+    def __init__(self, stream, extra_values=None):
+        self._stream = stream
+        self._extra_values = extra_values
+
+    def write(self, text):
+        return self._stream.write(redact_secrets(text, self._extra_values))
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
+
+    def flush(self):
+        return self._stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+@contextlib.contextmanager
+def redacting_output(extra_values=None):
+    """Redact secrets written to stdout and stderr in this block."""
+    old_out, old_err = sys.stdout, sys.stderr
+    sys.stdout = _RedactingStream(old_out, extra_values)
+    sys.stderr = _RedactingStream(old_err, extra_values)
+    try:
+        yield
+    finally:
+        sys.stdout, sys.stderr = old_out, old_err
+
+
 def run(cmd, cwd=None, env=None, stdin_file=None, stdin_text=None):
     """Run a command without a shell. Return (returncode, stdout, stderr)."""
     args = [str(c) for c in cmd]
@@ -227,8 +311,8 @@ def run(cmd, cwd=None, env=None, stdin_file=None, stdin_text=None):
             args, cwd=str(cwd) if cwd else None, env=env, input=data, text=True, capture_output=True
         )
     except FileNotFoundError:
-        return 127, "", f"{args[0]}: command not found"
-    return proc.returncode, proc.stdout, proc.stderr
+        return 127, "", redact_secrets(f"{args[0]}: command not found")
+    return proc.returncode, redact_secrets(proc.stdout or ""), redact_secrets(proc.stderr or "")
 
 
 MIN_BENCHMARK_SAMPLES = 6
@@ -393,7 +477,7 @@ class LLM:
             with urllib.request.urlopen(req, timeout=180) as resp:
                 return json.load(resp)
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:500]
+            detail = redact_secrets(exc.read().decode("utf-8", "replace")[:500], [self.key])
             if "temperature" in detail.lower() and "temperature" in payload:
                 return self._post({k: v for k, v in payload.items() if k != "temperature"})
             raise RuntimeError(f"LLM HTTP {exc.code}: {detail}") from exc
@@ -939,10 +1023,31 @@ class DebianOptimizerAgent:
             self.state["sandbox"] = {"type": "host"}
 
     # --- helpers -----------------------------------------------------------
+    def secret_values(self) -> list[str]:
+        values = []
+        key = getattr(getattr(self, "llm", None), "key", "")
+        if isinstance(key, str) and key:
+            values.append(key)
+        return values
+
+    def redact(self, text: str) -> str:
+        return redact_secrets(text, self.secret_values())
+
+    def write_redacted_text(self, path: Path, text: str) -> Path:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(self.redact(text), encoding="utf-8")
+        return path
+
+    def redacted_json(self, value) -> str:
+        secrets = self.secret_values()
+        text = json.dumps(redact_data(value, secrets), indent=2)
+        return redact_secrets(text, secrets) + "\n"
+
     def save_state(self) -> None:
         self.pkg_work.mkdir(parents=True, exist_ok=True)
         (self.pkg_work / "state.json").write_text(
-            json.dumps(self.state, indent=2) + "\n", encoding="utf-8"
+            self.redacted_json(self.state), encoding="utf-8"
         )
 
     def system_path(self) -> str:
@@ -1054,7 +1159,7 @@ class DebianOptimizerAgent:
         if path is None:
             return
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        tmp.write_text(self.redacted_json(data), encoding="utf-8")
         tmp.replace(path)
 
     def save_chroot_baseline(self) -> dict[str, str] | None:
@@ -1324,11 +1429,11 @@ class DebianOptimizerAgent:
                 "-o", "Acquire::Languages=none",
             ]
             rc, out, err = run(["apt-get", *opts, "update"], cwd=tmp)
-            (self.pkg_work / "apt-source-update.log").write_text(out + "\n" + err, encoding="utf-8")
+            self.write_redacted_text(self.pkg_work / "apt-source-update.log", out + "\n" + err)
             if rc != 0:
                 raise RuntimeError("temporary apt-get update failed:\n" + tail(err or out, 1200))
             rc, out, err = run(["apt-get", *opts, "source", self.pkg], cwd=self.pkg_work)
-            (self.pkg_work / "apt-source.log").write_text(out + "\n" + err, encoding="utf-8")
+            self.write_redacted_text(self.pkg_work / "apt-source.log", out + "\n" + err)
             if rc != 0:
                 raise RuntimeError("temporary apt-get source failed:\n" + tail(err or out, 1200))
         self.pkg_dir = self._find_source_dir()
@@ -1407,17 +1512,17 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
                     "extra_ldflags": sanitize_flags(data.get("extra_ldflags", ""), "extra_ldflags"),
                     "rustflags": sanitize_flags(data.get("rustflags", ""), "rustflags"),
                     "use_pgo": bool(data.get("use_pgo", False)),
-                    "notes": str(data.get("notes", ""))[:500],
+                    "notes": self.redact(str(data.get("notes", ""))[:500]),
                 }
             except (RuntimeError, ValueError) as exc:
-                print(f"      LLM plan failed ({exc}). Using the default flags.")
+                print(f"      LLM plan failed ({self.redact(str(exc))}). Using the default flags.")
         print(f"      CFLAGS += {self.plan['extra_cflags']}")
         print(f"      LDFLAGS += {self.plan['extra_ldflags']}")
         print(f"      Note: {self.plan['notes']}")
         if self.plan["use_pgo"] and not self.args.pgo_workload:
             print("      The plan suggests PGO. Add --pgo-workload CMD to use it.")
         self.state["stages"]["plan"] = self.plan
-        (self.pkg_work / "plan.json").write_text(json.dumps(self.plan, indent=2) + "\n", encoding="utf-8")
+        (self.pkg_work / "plan.json").write_text(self.redacted_json(self.plan), encoding="utf-8")
         self.detect_linker()
 
     # --- stage 3: CVEs -----------------------------------------------------
@@ -1508,7 +1613,7 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
             )
         else:
             rc, out, err = run(["dpkg-buildpackage", "-us", "-uc", "-b"], cwd=self.pkg_dir, env=env)
-        log.write_text(out + "\n" + err, encoding="utf-8")
+        self.write_redacted_text(log, out + "\n" + err)
         if rc != 0:
             print(f"      Build log: {log}")
         else:
@@ -1541,7 +1646,7 @@ Reply with the diff only."""
                 )
             )
         except RuntimeError as exc:
-            print(f"      LLM repair call failed: {exc}")
+            print(f"      LLM repair call failed: {self.redact(str(exc))}")
             return False
         problem = self.valid_diff(diff, self.pkg_dir)
         if problem:
@@ -1567,7 +1672,7 @@ Reply with the diff only."""
         else:
             print(f"      --unattended: applying LLM repair patch for attempt {attempt}.")
         patch_file = self.pkg_work / f"ai_fix_{attempt}.patch"
-        patch_file.write_text(diff + "\n", encoding="utf-8")
+        self.write_redacted_text(patch_file, diff + "\n")
         patch_cmd = ["patch", "-p1", "--forward", "--batch"]
 
         def apply_patch(extra: list[str]):
@@ -1654,7 +1759,7 @@ Reply with the diff only."""
                     env = os.environ.copy()
                     env["PATH"] = f"{bins / 'usr' / 'bin'}:{bins / 'bin'}:{self.system_path()}"
                     rc, out, err = run(["/bin/sh", "-c", self.args.pgo_workload], cwd=self.pkg_dir, env=env)
-                (self.pkg_work / "pgo-workload.log").write_text(out + "\n" + err, encoding="utf-8")
+                self.write_redacted_text(self.pkg_work / "pgo-workload.log", out + "\n" + err)
                 ok = rc == 0
                 if not ok:
                     print(f"      Workload failed. See {self.pkg_work / 'pgo-workload.log'}")
@@ -1747,7 +1852,7 @@ Reply with the diff only."""
             else:
                 rc, out, err = run(cmd, cwd=cwd, env=env)
             output = out + "\n" + err
-            log.write_text(output, encoding="utf-8")
+            self.write_redacted_text(log, output)
             passed, reason = self.test_run_result(rc, output, check_output)
             runs.append({
                 "attempt": attempt,
@@ -2074,7 +2179,8 @@ Reply with the diff only."""
 
     def run(self) -> None:
         with self.hold_chroot_lock():
-            self._run()
+            with redacting_output(self.secret_values):
+                self._run()
 
     def _run(self) -> None:
         try:
@@ -2176,11 +2282,18 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 
 def main(argv=None) -> int:
-    try:
-        DebianOptimizerAgent(parse_args(argv)).run()
-    except RuntimeError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+    agent = None
+
+    def known_secrets():
+        return agent.secret_values() if agent is not None else []
+
+    with redacting_output(known_secrets):
+        try:
+            agent = DebianOptimizerAgent(parse_args(argv))
+            agent.run()
+        except RuntimeError as exc:
+            print(f"ERROR: {redact_secrets(str(exc), known_secrets())}", file=sys.stderr)
+            return 1
     return 0
 
 

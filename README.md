@@ -95,6 +95,8 @@ job prints a warning and skips that version without failing the workflow.
 Each run writes `plan.json`, `build-*.log`, `tests.log`, `bench-*.json` and `state.json` in `WORK_DIR/<package>/`.
 `state.json` has `tuned` (`true`, `false`, or `null`), `stages.tests`, and the `stages.flags` details.
 
+The agent replaces the value of `LLM_API_KEY` with `[REDACTED]` in state files, logs, error output, reports, provenance manifests, and captured subprocess output.
+
 ## Source fetching
 
 The agent fetches the source code with `apt-get source` on the host. If that

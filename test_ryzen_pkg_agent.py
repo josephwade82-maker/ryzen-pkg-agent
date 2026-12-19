@@ -2,12 +2,15 @@
 """Fast unit tests for pure helpers and journal cleanup in ryzen_pkg_agent."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
+import urllib.error
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -515,6 +518,114 @@ class CheckReleasesCleanupTest(unittest.TestCase):
         text = output.getvalue()
         self.assertIn("noble-amd64: 2.0 KiB", text)
         self.assertIn("noble-native: 512 B", text)
+
+
+class SecretRedactionTest(unittest.TestCase):
+    SECRET = "sk-test-secret-9f8e7d6c5b4a"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        env = mock.patch.dict(os.environ, {"LLM_API_KEY": self.SECRET})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def make_build_agent(self):
+        pkg_work = self.root / "work" / "demo"
+        pkg_dir = pkg_work / "demo-1.0"
+        (pkg_dir / "debian").mkdir(parents=True)
+        (pkg_dir / "debian" / "changelog").write_text(
+            "demo (1.0) noble; urgency=low\n", encoding="utf-8"
+        )
+        agent = make_agent(pkg_dir)
+        agent.pkg = "demo"
+        agent.arch = "native"
+        agent.host = "Test Host"
+        agent.pkg_work = pkg_work
+        agent.llm = ryzen_pkg_agent.LLM()
+        agent.linker_flag = ""
+        agent.plan = dict(ryzen_pkg_agent.DEFAULT_PLAN)
+        agent.state = {"package": "demo", "arch": "native", "tuned": None, "stages": {}}
+        agent.args = parse_args(["--package", "demo", "--sandbox", "host"])
+        return agent
+
+    def test_state_logs_and_manifest_redact_secret(self):
+        agent = self.make_build_agent()
+        agent.state["stages"]["plan"] = {"notes": f"key is {self.SECRET}"}
+        agent.state["stages"]["benchmark"] = {"error": f"Bearer {self.SECRET}"}
+        agent.plan["notes"] = f"plan uses {self.SECRET}"
+        agent.save_state()
+        state_text = (agent.pkg_work / "state.json").read_text(encoding="utf-8")
+        self.assertNotIn(self.SECRET, state_text)
+        self.assertIn("[REDACTED]", state_text)
+
+        log = agent.pkg_work / "build-1.log"
+        agent.write_redacted_text(log, f"compiler output {self.SECRET}\n")
+        log_text = log.read_text(encoding="utf-8")
+        self.assertNotIn(self.SECRET, log_text)
+        self.assertIn("[REDACTED]", log_text)
+
+        deb = agent.pkg_work / "demo_1.0_amd64.deb"
+        deb.write_bytes(b"debdata")
+
+        def fake_run(cmd, **kwargs):
+            return 0, "Package: demo\nVersion: 1.0\nArchitecture: amd64\n", ""
+
+        with mock.patch.object(ryzen_pkg_agent, "run", side_effect=fake_run):
+            manifest_path = agent.write_provenance_manifest()
+        manifest_text = manifest_path.read_text(encoding="utf-8")
+        self.assertNotIn(self.SECRET, manifest_text)
+        self.assertIn("[REDACTED]", manifest_text)
+
+    def test_error_output_and_llm_error_redact_secret(self):
+        def noisy_run(agent):
+            print(f"normal output contains {self.SECRET}")
+            raise RuntimeError(f"LLM HTTP 401: bad key {self.SECRET}")
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(ryzen_pkg_agent.DebianOptimizerAgent, "run", noisy_run), \
+             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = ryzen_pkg_agent.main([
+                "--package", "demo", "--sandbox", "host", "--work-dir", str(self.root / "run"),
+            ])
+        self.assertEqual(rc, 1)
+        self.assertNotIn(self.SECRET, stdout.getvalue())
+        self.assertNotIn(self.SECRET, stderr.getvalue())
+        self.assertIn("[REDACTED]", stdout.getvalue())
+        self.assertIn("[REDACTED]", stderr.getvalue())
+
+        llm = ryzen_pkg_agent.LLM()
+        error = urllib.error.HTTPError(
+            "https://example.test/v1/chat/completions", 401, "Unauthorized", {},
+            io.BytesIO(f"bad key {self.SECRET}".encode("utf-8")),
+        )
+        with mock.patch.object(ryzen_pkg_agent.urllib.request, "urlopen", side_effect=error):
+            with self.assertRaises(RuntimeError) as ctx:
+                llm.chat("system", "user")
+        self.assertNotIn(self.SECRET, str(ctx.exception))
+        self.assertIn("[REDACTED]", str(ctx.exception))
+
+    def test_subprocess_output_and_reports_redact_secret(self):
+        proc = mock.Mock(returncode=0, stdout=f"stdout {self.SECRET}",
+                         stderr=f"stderr {self.SECRET}")
+        with mock.patch.object(ryzen_pkg_agent.subprocess, "run", return_value=proc):
+            rc, out, err = ryzen_pkg_agent.run(["echo"])
+        self.assertEqual(rc, 0)
+        self.assertNotIn(self.SECRET, out)
+        self.assertNotIn(self.SECRET, err)
+        self.assertIn("[REDACTED]", out)
+        self.assertIn("[REDACTED]", err)
+
+        report_path = self.root / "report.json"
+        check_chroot.write_report(report_path, {
+            "error": f"Bearer {self.SECRET}",
+            "checks": [{"dirty_paths": [f"/tmp/{self.SECRET}"]}],
+        })
+        text = report_path.read_text(encoding="utf-8")
+        self.assertNotIn(self.SECRET, text)
+        self.assertIn("[REDACTED]", text)
+        self.assertEqual(json.loads(text)["checks"][0]["dirty_paths"], ["/tmp/[REDACTED]"])
 
 
 class BenchmarkOptionsTest(unittest.TestCase):

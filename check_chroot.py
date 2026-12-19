@@ -33,6 +33,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from ryzen_pkg_agent import redact_data, redact_secrets
+
 CHECKS = (
     ("test gate", "check_test_gate.py", True),
     ("full pipeline", "check_pipeline.py", True),
@@ -145,7 +147,8 @@ def write_report(path: str | Path | None, report: dict) -> None:
         return
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    safe = redact_data(report)
+    target.write_text(redact_secrets(json.dumps(safe, indent=2)) + "\n", encoding="utf-8")
 
 
 def main() -> int:
