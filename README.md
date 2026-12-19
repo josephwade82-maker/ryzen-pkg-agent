@@ -92,8 +92,16 @@ job prints a warning and skips that version without failing the workflow.
 | `--sysroot DIR` | `WORK_DIR/sysroot/<release>-<arch>` | Clean chroot directory. Reused when it exists. |
 | `--mirror URL` | `http://archive.ubuntu.com/ubuntu` | Ubuntu mirror for the clean chroot and the temporary source list. |
 
-Each run writes `plan.json`, `build-*.log`, `tests.log`, `bench-*.json` and `state.json` in `WORK_DIR/<package>/`.
+Each run writes `plan.json`, `build-*.log`, `tests.log`, `bench-*.json`, `state.json` and `provenance.json` in `WORK_DIR/<package>/`.
 `state.json` has `tuned` (`true`, `false`, or `null`), `stages.tests`, and the `stages.flags` details.
+
+When a run finishes all stages, `provenance.json` lists what went into the built packages so you can review them before installing:
+
+- `artifacts`: every `.deb` file with `filename`, `sha256`, `size`, `package`, `version`, and `architecture`;
+- `package`, `source_version`, `arch`, `host`, and `generated_at`;
+- `cve_patches`: applied patch names, official patch sources, and local patch names;
+- `build_flags`: compiler, linker, and Rust flags, linker choice, plan, and PGO details;
+- `benchmark`: the recorded benchmark result, or `null` when no benchmark ran.
 
 The agent replaces the value of `LLM_API_KEY` with `[REDACTED]` in state files, logs, error output, reports, provenance manifests, and captured subprocess output.
 
@@ -284,7 +292,8 @@ OpenAI-compatible LLM server and a tiny fixture package named `pipecheck`. It
 needs no real LLM key and no network access. The fake server returns a plan
 with an extra compiler flag, then a repair diff after the first build fails on a
 compile error. The check requires two build attempts, the repair patch file, a
-passing test stage, a `TUNED` flag check, and a benchmark stage. A small host
+passing test stage, a `TUNED` flag check, a benchmark stage, and a `provenance.json`
+manifest with artifact checksums, versions, flags, CVE details, and benchmark results. A small host
 wrapper named `hyperfine` and a stock `pipecheck` program in the check's own
 `PATH` let the benchmark run on hosts without `hyperfine`. The fake hyperfine
 records its arguments and runs each command once. The check requires the stock

@@ -520,6 +520,100 @@ class CheckReleasesCleanupTest(unittest.TestCase):
         self.assertIn("noble-native: 512 B", text)
 
 
+class ProvenanceManifestTest(unittest.TestCase):
+    def make_agent_with_build(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        pkg_work = root / "work" / "demo"
+        pkg_dir = pkg_work / "demo-1.0"
+        (pkg_dir / "debian").mkdir(parents=True)
+        (pkg_dir / "debian" / "changelog").write_text(
+            "demo (1.0) noble; urgency=low\n", encoding="utf-8"
+        )
+        deb = pkg_work / "demo_1.0_amd64.deb"
+        deb.write_bytes(b"debdata")
+        agent = make_agent(pkg_dir)
+        agent.pkg = "demo"
+        agent.arch = "native"
+        agent.host = "Test Host"
+        agent.pkg_work = pkg_work
+        agent.linker_flag = "-fuse-ld=mold"
+        agent.args = parse_args(["--package", "demo", "--pgo-workload", "demo-workload"])
+        agent.plan = {
+            "extra_cflags": "-fno-plt", "extra_ldflags": "", "rustflags": "",
+            "use_pgo": True, "notes": "test plan",
+        }
+        agent.state = {
+            "tuned": True,
+            "stages": {
+                "build": {"ok": True, "pgo": True},
+                "cves": [
+                    {"cve": "CVE-2026-1", "status": "applied", "source": "debian",
+                     "patches": ["a.patch"], "fixed_version": "1.1"},
+                    {"cve": "CVE-2026-2", "status": "conflict", "source": "debian",
+                     "patches": [], "fixed_version": None},
+                ],
+                "local_cve_patches": [
+                    {"name": "CVE-2026-3.patch", "applied": True, "message": "applied"},
+                    {"name": "bad.patch", "applied": False, "message": "skipped"},
+                ],
+                "cve_gate": {"applied": ["CVE-2026-1", "CVE-2026-3.patch"]},
+                "benchmark": {"verdict": "faster", "change_percent": -10.0},
+            },
+        }
+        self.deb = deb
+        return agent
+
+    def fake_deb_run(self, cmd, **kwargs):
+        self.assertEqual(cmd[:2], ["dpkg-deb", "-f"])
+        return 0, "Package: demo\nVersion: 1.0\nArchitecture: amd64\n", ""
+
+    def test_manifest_has_checksums_versions_cves_flags_and_benchmark(self):
+        agent = self.make_agent_with_build()
+        with mock.patch.object(ryzen_pkg_agent, "run", side_effect=self.fake_deb_run):
+            manifest = agent.provenance_manifest()
+        self.assertEqual(manifest["schema"], 1)
+        self.assertEqual(manifest["package"], "demo")
+        self.assertEqual(manifest["source_version"], "1.0")
+        self.assertEqual(manifest["host"], "Test Host")
+        self.assertTrue(manifest["generated_at"].endswith("Z"))
+        artifact = manifest["artifacts"][0]
+        self.assertEqual(artifact["filename"], "demo_1.0_amd64.deb")
+        self.assertEqual(artifact["sha256"], hashlib.sha256(b"debdata").hexdigest())
+        self.assertEqual(artifact["size"], 7)
+        self.assertEqual(artifact["package"], "demo")
+        self.assertEqual(artifact["version"], "1.0")
+        self.assertEqual(artifact["architecture"], "amd64")
+        cves = manifest["cve_patches"]
+        self.assertEqual(cves["applied"], ["CVE-2026-1", "CVE-2026-3.patch"])
+        self.assertEqual([item["cve"] for item in cves["official"]], ["CVE-2026-1"])
+        self.assertEqual(cves["official"][0]["patches"], ["a.patch"])
+        self.assertEqual([item["name"] for item in cves["local"]], ["CVE-2026-3.patch"])
+        flags = manifest["build_flags"]
+        self.assertEqual(flags["arch"], "native")
+        self.assertIn("-march=native", flags["cflags"])
+        self.assertIn("-fno-plt", flags["cflags"])
+        self.assertEqual(flags["linker"], "-fuse-ld=mold")
+        self.assertEqual(flags["plan"]["notes"], "test plan")
+        self.assertTrue(flags["pgo_build"])
+        self.assertEqual(flags["pgo_workload"], "demo-workload")
+        self.assertEqual(manifest["benchmark"]["verdict"], "faster")
+
+    def test_write_manifest_and_missing_deb(self):
+        agent = self.make_agent_with_build()
+        with mock.patch.object(ryzen_pkg_agent, "run", side_effect=self.fake_deb_run):
+            path = agent.write_provenance_manifest()
+        self.assertEqual(path, agent.pkg_work / "provenance.json")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(data["artifacts"][0]["package"], "demo")
+        self.assertEqual(ryzen_pkg_agent.sha256_file(self.deb),
+                         hashlib.sha256(b"debdata").hexdigest())
+        self.deb.unlink()
+        with self.assertRaises(RuntimeError):
+            agent.provenance_manifest()
+
+
 class SecretRedactionTest(unittest.TestCase):
     SECRET = "sk-test-secret-9f8e7d6c5b4a"
 

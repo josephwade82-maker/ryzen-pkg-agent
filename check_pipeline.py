@@ -283,6 +283,28 @@ def main() -> int:
                 and bench.get("verdict") == "faster",
                 f"benchmark did not complete: {bench}")
         require((agent.pkg_work / "bench.json").is_file(), "benchmark JSON was not written")
+        manifest_path = agent.pkg_work / "provenance.json"
+        require(manifest_path.is_file(), "provenance manifest was not written")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        require(manifest.get("package") == PKG and manifest.get("source_version") == "1.0",
+                f"provenance manifest has wrong package or source version: {manifest}")
+        artifacts = manifest.get("artifacts", [])
+        require(isinstance(artifacts, list) and len(artifacts) == 1,
+                f"provenance manifest has wrong artifacts: {artifacts}")
+        artifact = artifacts[0]
+        require(len(str(artifact.get("sha256", ""))) == 64
+                and artifact.get("size", 0) > 0
+                and artifact.get("package") == PKG
+                and artifact.get("version") == "1.0"
+                and artifact.get("architecture"),
+                f"provenance artifact is invalid: {artifact}")
+        require(manifest.get("build_flags", {}).get("arch") == args.arch
+                and "-fno-plt" in manifest.get("build_flags", {}).get("cflags", ""),
+                f"provenance build flags are invalid: {manifest.get('build_flags')}")
+        require(manifest.get("cve_patches", {}).get("applied") == [],
+                f"provenance CVE patches are invalid: {manifest.get('cve_patches')}")
+        require(manifest.get("benchmark", {}).get("verdict") == "faster",
+                f"provenance benchmark is invalid: {manifest.get('benchmark')}")
         args_file = bin_dir / "hyperfine-args.json"
         require(args_file.is_file(), "fake hyperfine did not record its arguments")
         recorded = json.loads(args_file.read_text(encoding="utf-8"))
@@ -307,6 +329,7 @@ def main() -> int:
         saved = json.loads((agent.pkg_work / "state.json").read_text(encoding="utf-8"))
         require(saved.get("tuned") is True and saved["stages"].get("benchmark", {}).get("verdict") == "faster",
                 "state.json does not hold the final pipeline result")
+
     except Exception as exc:
         message = str(exc) if isinstance(exc, CheckFailure) else f"{type(exc).__name__}: {exc}"
         print(f"FAIL: {message}")
@@ -324,6 +347,7 @@ def main() -> int:
     print(f"tests: {tests.get('command')} passed")
     print(f"flags: {flags.get('reason')}")
     print(f"benchmark: stock vs tuned, verdict {bench.get('verdict')}")
+    print(f"provenance: {len(artifacts)} artifact(s), checksum and metadata recorded")
     print(f"PASS: full pipeline finished offline with a fake LLM. Work dir: {work}")
     return 0
 

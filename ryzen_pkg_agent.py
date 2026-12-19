@@ -38,6 +38,7 @@ import argparse
 import contextlib
 import fcntl
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -52,6 +53,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 import cve_patch
@@ -214,6 +216,15 @@ def parse_dep_specs(text: str) -> list[str]:
 
 def tail(text: str, size: int = 4000) -> str:
     return text if len(text) <= size else "...\n" + text[-size:]
+
+
+def sha256_file(path: Path) -> str:
+    """Return the SHA-256 checksum of a file."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 REDACTED = "[REDACTED]"
@@ -1976,6 +1987,88 @@ Reply with the diff only."""
         elif status == "unknown":
             print("      No evidence found. Check the build log and the package's build system.")
 
+    def deb_metadata(self, deb: Path) -> dict[str, str]:
+        """Read package name, version, and architecture from a .deb file."""
+        rc, out, err = run(["dpkg-deb", "-f", str(deb), "Package", "Version", "Architecture"])
+        if rc != 0:
+            raise RuntimeError(f"dpkg-deb -f failed for {deb.name}: {tail(err or out, 500)}")
+        fields = {}
+        for line in out.splitlines():
+            if ":" in line:
+                key, value = line.split(":", 1)
+                fields[key.strip()] = value.strip()
+        return fields
+
+    def provenance_manifest(self) -> dict:
+        """Build the provenance manifest for the finished package."""
+        stages = self.state.get("stages", {})
+        artifacts = []
+        for deb in sorted(self.pkg_work.glob("*.deb")):
+            meta = self.deb_metadata(deb)
+            artifacts.append({
+                "filename": deb.name,
+                "sha256": sha256_file(deb),
+                "size": deb.stat().st_size,
+                "package": meta.get("Package"),
+                "version": meta.get("Version"),
+                "architecture": meta.get("Architecture"),
+            })
+        if not artifacts:
+            raise RuntimeError(f"No .deb files found in {self.pkg_work} for the provenance manifest")
+
+        official_cves = [
+            {k: item.get(k) for k in ("cve", "source", "patches", "fixed_version")}
+            for item in stages.get("cves", [])
+            if isinstance(item, dict) and item.get("status") == "applied"
+        ]
+        local_cves = [
+            {"name": item.get("name"), "message": item.get("message")}
+            for item in stages.get("local_cve_patches", [])
+            if isinstance(item, dict) and item.get("applied")
+        ]
+        gate = stages.get("cve_gate") or {}
+        applied = gate.get("applied")
+        if not isinstance(applied, list):
+            applied = [item["cve"] for item in official_cves if item.get("cve")]
+            applied += [item["name"] for item in local_cves if item.get("name")]
+
+        build_vars = self.build_vars()
+        build_stage = stages.get("build") or {}
+        build_flags = {
+            "arch": self.arch,
+            "cflags": build_vars.get("DEB_CFLAGS_APPEND", ""),
+            "cxxflags": build_vars.get("DEB_CXXFLAGS_APPEND", ""),
+            "fflags": build_vars.get("DEB_FFLAGS_APPEND", ""),
+            "ldflags": build_vars.get("DEB_LDFLAGS_APPEND", ""),
+            "rustflags": build_vars.get("RUSTFLAGS", ""),
+            "deb_build_options": build_vars.get("DEB_BUILD_OPTIONS", ""),
+            "linker": self.linker_flag or None,
+            "plan": dict(self.plan),
+            "pgo_build": bool(build_stage.get("pgo")),
+            "pgo_workload": getattr(self.args, "pgo_workload", None),
+        }
+        return {
+            "schema": 1,
+            "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "package": self.pkg,
+            "source_version": self.source_version(),
+            "arch": self.arch,
+            "host": self.host,
+            "artifacts": artifacts,
+            "cve_patches": {
+                "applied": applied,
+                "official": official_cves,
+                "local": local_cves,
+            },
+            "build_flags": build_flags,
+            "benchmark": stages.get("benchmark"),
+        }
+
+    def write_provenance_manifest(self) -> Path:
+        path = self.pkg_work / "provenance.json"
+        path.write_text(self.redacted_json(self.provenance_manifest()), encoding="utf-8")
+        return path
+
     def find_program(self, program: str, extract_dir: Path | None) -> tuple[str | None, dict[str, str]]:
         """Resolve the program with the stock PATH or with the tuned binaries first."""
         env = os.environ.copy()
@@ -2225,11 +2318,13 @@ Reply with the diff only."""
                 raise RuntimeError("Tests failed on the tuned build. Logs: " + logs)
             self.check_flags()
             self.benchmark()
+            manifest_path = self.write_provenance_manifest()
             self.save_state()
             if self.state.get("cve_patched"):
                 print("NOTE: This build includes CVE patches. It is patched, not clean. "
                       "See stages.cve_gate and stages.tests in state.json.")
             print(f"Done. State file: {self.pkg_work / 'state.json'}")
+            print(f"Provenance manifest: {manifest_path}")
         finally:
             # A later run must start from the same clean package set.
             self.cleanup_chroot_packages()
