@@ -28,6 +28,7 @@ use **Ubuntu 26.04 LTS** instead. The scripts also work there (GCC 15.2, LLVM 21
 | `check_chroot.py` | Self-check runner: runs the test gate, full pipeline, CVE sandbox, Build-Depends cleanup, and Launchpad fallback checks in order. |
 | `check_benchmark_real.py` | Benchmark check: runs the agent benchmark with a real `hyperfine` binary and a tiny compiled C program. |
 | `check_packaging_tools.py` | Self-check: runs the sbuild, reprepro, EECS-NTNU pperf (`sampler`), and Linux perf fallback paths with small executable wrappers. |
+| `check_packaging_tools_real.py` | Optional real-tool check: builds with real sbuild and publishes with real reprepro. |
 | `verify_provenance.py` | Checks a built `.deb` against `provenance.json` and prints the review details. |
 | `check_releases.py` | Release check runner: builds or reuses a chroot for each supported Ubuntu release and runs `check_chroot.py` on each one. |
 
@@ -75,8 +76,10 @@ job prints a warning and skips that version without failing the workflow.
 also be started by hand with `workflow_dispatch`. It runs
 `check_releases.py --releases stonking --arch native` as root. This builds a
 fresh clean chroot from the real Ubuntu downloads and runs all chroot checks,
-including the Launchpad fallback download. This catches upstream mirror,
-package, and download changes that offline CI cannot see.
+including the Launchpad fallback download. It also runs
+`check_packaging_tools_real.py` with real `sbuild` and `reprepro` after preparing
+an sbuild unshare chroot. This catches upstream mirror, package, download, and
+packaging tool changes that offline CI cannot see.
 
 ## Options
 
@@ -603,4 +606,6 @@ commands, then any build log line. It prints one of three results and saves it i
 
 The agent calls `sbuild`, `reprepro`, EECS-NTNU pperf (`sampler`), and Linux
 `perf` when you install them. It does not install a package for them at runtime.
-See "Build tools and local repository" above.
+See "Build tools and local repository" above. For a real sbuild and reprepro
+check, install `sbuild`, `reprepro`, `gcc`, and `make`, prepare an sbuild unshare
+chroot, and run `python3 check_packaging_tools_real.py`.
