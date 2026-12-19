@@ -2800,6 +2800,7 @@ Reply with the diff only."""
             print(f"      Repository ready: {repo} (codename {codename})")
         else:
             print(f"      reprepro failed. See {log}")
+            print(log.read_text(encoding="utf-8", errors="replace"))
 
     def benchmark_skip(self, cmd: str, error: str, stock_version: str | None = None,
                        tuned_version: str | None = None) -> None:
