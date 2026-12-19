@@ -152,7 +152,8 @@ def restore_package(agent: DebianOptimizerAgent, name: str, version: str) -> Non
     chroot = agent.chroot
     with agent.hold_chroot_lock():
         rc, out, err = chroot.run(
-            chroot.apt("install", "-y", "--no-install-recommends", f"{name}={version}"),
+            chroot.apt("install", "-y", "--no-install-recommends", "--allow-downgrades",
+                       f"{name}={version}"),
             preload=chroot.use_preload,
         )
     require(rc == 0, f"could not restore {name}={version}: {(err or out).strip()}")

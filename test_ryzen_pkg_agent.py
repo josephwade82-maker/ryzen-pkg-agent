@@ -684,6 +684,73 @@ class LaunchpadFallbackCheckTest(unittest.TestCase):
         self.assertFalse((work / "setup-debs").exists())
         self.assertFalse((chroot_root / "tmp" / "good_1.0_amd64.deb").exists())
 
+    def test_restore_package_allows_downgrades(self):
+        calls = []
+
+        class Chroot:
+            use_preload = False
+
+            def apt(self, *args):
+                return ["apt-get", *args]
+
+            def run(self, cmd, **kwargs):
+                calls.append(cmd)
+                return 0, "", ""
+
+        agent = mock.Mock(chroot=Chroot())
+        agent.hold_chroot_lock.return_value = contextlib.nullcontext()
+        lp.restore_package(agent, "good", "1.0")
+        self.assertIn("--allow-downgrades", calls[0])
+        self.assertIn("good=1.0", calls[0])
+
+    def test_setup_old_version_rolls_back_changed_packages(self):
+        work = self.root / "work"
+        work.mkdir()
+        chroot_root = self.root / "chroot"
+        (chroot_root / "tmp").mkdir(parents=True)
+        versions = {"good": "2.0", "other": "1.0"}
+
+        class Chroot:
+            root = chroot_root
+            series = "plucky"
+            arch = "amd64"
+            use_preload = False
+
+            def available_versions(self, names):
+                return {"good": {"2.0"}}
+
+            def apt(self, *args):
+                return ["apt-get", *args]
+
+            def download_old_deb(self, name, old, dest_dir):
+                dest = dest_dir / f"{name}_{old}_amd64.deb"
+                dest.write_bytes(b"deb")
+                return dest
+
+            def run(self, cmd, **kwargs):
+                if cmd[-1] == "/tmp/good_1.0_amd64.deb":
+                    if "-y" in cmd:
+                        versions["good"] = "1.0"
+                        versions["other"] = "2.0"
+                        return 0, "", ""
+                    return 0, "Inst good [2.0] (1.0 Ubuntu:test [amd64])\n", ""
+                if cmd[-1] == "good=2.0":
+                    versions["good"] = "2.0"
+                    return 0, "", ""
+                return 1, "", "unexpected command"
+
+            def package_versions(self):
+                return dict(versions)
+
+        agent = mock.Mock(chroot=Chroot())
+        agent.hold_chroot_lock.return_value = contextlib.nullcontext()
+        with mock.patch.object(lp, "superseded_versions", return_value=["1.0"]), \
+             mock.patch.object(cve_patch, "dpkg_compare", return_value=True), \
+             mock.patch.object(lp, "check_deb", return_value=(3, "amd64")):
+            with self.assertRaises(lp.CheckFailure):
+                lp.setup_old_version(agent, {"good": "2.0", "other": "1.0"}, work)
+        self.assertEqual(versions["good"], "2.0")
+
 
 class DownloadOldDebTest(unittest.TestCase):
     def setUp(self):
