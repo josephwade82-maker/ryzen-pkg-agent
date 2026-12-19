@@ -874,6 +874,73 @@ class StageCacheTest(unittest.TestCase):
         self.assertTrue((self.pkg_work / "bench.json").is_file())
 
 
+class PackagingToolsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.work = self.root / "work"
+        self.pkg_work = self.work / "demo"
+        self.pkg_dir = self.pkg_work / "demo-1.0"
+        (self.pkg_dir / "debian").mkdir(parents=True)
+        (self.pkg_dir / "debian" / "changelog").write_text(
+            "demo (1.0) noble; urgency=low\n", encoding="utf-8"
+        )
+        self.agent = make_agent(self.pkg_dir)
+        self.agent.pkg = "demo"
+        self.agent.arch = "native"
+        self.agent.host = "Test Host"
+        self.agent.series = "noble"
+        self.agent.work = self.work
+        self.agent.pkg_work = self.pkg_work
+        self.agent.llm = SimpleNamespace(key="")
+        self.agent.args = parse_args(["--package", "demo", "--sandbox", "host"])
+        self.agent.plan = dict(ryzen_pkg_agent.DEFAULT_PLAN)
+        self.agent.linker_flag = ""
+        self.agent.success_log = None
+        self.agent.extract_dir = None
+        self.agent.chroot = None
+        self.agent.state = {"stages": {}}
+
+    def test_builder_tool_selection(self):
+        with mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value="/usr/bin/sbuild"):
+            self.assertEqual(self.agent.builder_tool(), "sbuild")
+            self.agent.args.builder = "dpkg"
+            self.assertEqual(self.agent.builder_tool(), "dpkg-buildpackage")
+            self.agent.args.builder = "auto"
+            self.agent.chroot = object()
+            self.assertEqual(self.agent.builder_tool(), "dpkg-buildpackage")
+        with mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value=None):
+            self.agent.chroot = None
+            self.agent.args.builder = "auto"
+            self.assertEqual(self.agent.builder_tool(), "dpkg-buildpackage")
+
+    def test_sbuild_build_command_passes_flags_without_secrets(self):
+        self.agent.args.builder = "sbuild"
+        env = {
+            "DEB_CFLAGS_APPEND": "-O3 -march=native -fno-plt",
+            "DEB_BUILD_OPTIONS": "parallel=2",
+            "LLM_API_KEY": "sk-secret-do-not-copy",
+        }
+        with mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value="/usr/bin/sbuild"), \
+             mock.patch.object(ryzen_pkg_agent, "run", return_value=(0, "built", "")) as run_mock:
+            ok, _ = self.agent.build(env, 1)
+        self.assertTrue(ok)
+        cmd = run_mock.call_args.args[0]
+        self.assertEqual(cmd[0], "/usr/bin/sbuild")
+        self.assertIn("--chroot-mode=unshare", cmd)
+        self.assertEqual(cmd[cmd.index("--dist") + 1], "noble")
+        run_env = run_mock.call_args.kwargs["env"]
+        config = Path(run_env["SBUILD_CONFIG"])
+        self.assertEqual(config, self.pkg_work / "sbuild.conf")
+        text = config.read_text(encoding="utf-8")
+        self.assertIn("DEB_CFLAGS_APPEND", text)
+        self.assertIn("-march=native", text)
+        self.assertNotIn("sk-secret-do-not-copy", text)
+        self.assertEqual(self.agent.success_log, self.pkg_work / "build-1.log")
+        self.assertTrue((self.pkg_work / "build-1.log").is_file())
+
+
 class BenchmarkOptionsTest(unittest.TestCase):
     def test_benchmark_runs_default_and_custom(self):
         self.assertEqual(parse_args(["--package", "gawk"]).benchmark_runs, 10)

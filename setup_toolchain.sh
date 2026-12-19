@@ -25,7 +25,8 @@ apt-get install -y --no-install-recommends \
   ccache mold lld \
   cmake ninja-build meson pkg-config autoconf automake libtool \
   gcc g++ gfortran clang rustc cargo \
-  hyperfine ca-certificates git python3 xz-utils
+  hyperfine ca-certificates git python3 xz-utils \
+  sbuild mmdebstrap uidmap
 ccache --max-size=5G || true
 
 echo "==> Tool versions"
@@ -33,7 +34,7 @@ gcc --version | head -1
 clang --version | head -1
 rustc --version
 python3 --version
-for tool in mold ccache quilt fakeroot hyperfine dpkg-buildpackage; do
+for tool in mold ccache quilt fakeroot hyperfine dpkg-buildpackage sbuild; do
   if command -v "$tool" >/dev/null; then echo "$tool: $(command -v "$tool")"; else echo "$tool: MISSING"; fi
 done
 

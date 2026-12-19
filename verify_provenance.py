@@ -94,7 +94,7 @@ def format_review(deb: Path, manifest: dict, metadata: dict[str, str],
     flags = manifest.get("build_flags") or {}
     lines.append("Build flags:")
     for key in ("arch", "cflags", "cxxflags", "fflags", "ldflags", "rustflags", "linker",
-                "deb_build_options", "pgo_build", "pgo_workload"):
+                "builder", "deb_build_options", "pgo_build", "pgo_workload"):
         if flags.get(key) not in (None, ""):
             lines.append(f"  {key}: {flags[key]}")
     plan = flags.get("plan")

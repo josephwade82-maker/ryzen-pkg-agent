@@ -14,6 +14,7 @@ RUN sed -i -e 's/^Components: .*/Components: main universe restricted multiverse
       cmake ninja-build meson pkg-config autoconf automake libtool \
       gcc g++ gfortran clang rustc cargo \
       hyperfine ca-certificates git python3 xz-utils \
+      sbuild mmdebstrap uidmap \
  && rm -rf /var/lib/apt/lists/* \
  && ccache --max-size=5G
 
@@ -23,6 +24,7 @@ COPY ryzen_pkg_agent.py cve_patch.py ./
 # This container is already a clean environment, and Docker blocks the mounts
 # that the chroot sandbox needs. Build directly in the container.
 ENV RYZEN_SANDBOX=host
+ENV RYZEN_BUILDER=dpkg
 
 # Source packages, logs and .deb files go here. Mount a volume to keep them.
 ENV RYZEN_WORK_DIR=/work

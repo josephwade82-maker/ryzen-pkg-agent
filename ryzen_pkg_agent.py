@@ -1951,15 +1951,73 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
         self.save_state()
 
     # --- stage 4: build ----------------------------------------------------
+    def builder_tool(self) -> str:
+        """Choose the build command. Auto uses sbuild on the host when installed."""
+        choice = getattr(self.args, "builder", "auto")
+        if choice == "dpkg":
+            return "dpkg-buildpackage"
+        if choice == "sbuild":
+            return "sbuild"
+        if getattr(self, "chroot", None) is None and shutil.which("sbuild"):
+            return "sbuild"
+        return "dpkg-buildpackage"
+
+    @staticmethod
+    def sbuild_config_text(env: dict[str, str]) -> str:
+        """Write an sbuild config that passes the tuned build variables."""
+        keys = (
+            "DEB_CFLAGS_APPEND", "DEB_CXXFLAGS_APPEND", "DEB_FFLAGS_APPEND",
+            "DEB_LDFLAGS_APPEND", "RUSTFLAGS", "DEB_BUILD_OPTIONS", "DEB_BUILD_PROFILES",
+            "CC", "CXX", "SOURCE_DATE_EPOCH",
+        )
+        lines = [
+            "$batch_mode = 1;",
+            "$run_lintian = 0;",
+            "$run_autopkgtest = 0;",
+            "$purge_session = 'always';",
+            "$build_environment = {",
+        ]
+        for key in keys:
+            if key not in env:
+                continue
+            value = str(env[key]).replace("\\", "\\\\").replace("'", "\\'")
+            lines.append(f"    '{key}' => '{value}',")
+        lines.append("};")
+        return "\n".join(lines) + "\n"
+
+    def build_command(self, env: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+        tool = self.builder_tool()
+        if tool == "sbuild":
+            exe = shutil.which("sbuild")
+            if not exe:
+                raise RuntimeError(
+                    "sbuild was requested with --builder sbuild, but it is not installed. "
+                    "Install sbuild, or use --builder dpkg."
+                )
+            config = self.pkg_work / "sbuild.conf"
+            self.write_redacted_text(config, self.sbuild_config_text(env))
+            cmd = [exe, "--batch", "--chroot-mode=unshare"]
+            if self.series:
+                cmd += ["--dist", self.series]
+            cmd += ["--arch", host_deb_arch(), "--no-clean-source"]
+            run_env = {
+                "PATH": os.environ.get("PATH", self.system_path()),
+                "HOME": os.environ.get("HOME", "/root"),
+                "LANG": "C.UTF-8",
+                "SBUILD_CONFIG": str(config),
+            }
+            return cmd, run_env
+        return ["dpkg-buildpackage", "-us", "-uc", "-b"], env
+
     def build(self, env: dict[str, str], attempt: int) -> tuple[bool, str]:
         log = self.pkg_work / f"build-{attempt}.log"
-        if self.chroot:
+        cmd, cmd_env = self.build_command(env)
+        if cmd[0] == "dpkg-buildpackage" and getattr(self, "chroot", None):
             rc, out, err = self.chroot.run(
-                ["dpkg-buildpackage", "-us", "-uc", "-b"], env=env, cwd=self.pkg_dir,
-                bind=self.pkg_work, readonly=True,
+                cmd, env=cmd_env, cwd=self.pkg_dir, bind=self.pkg_work, readonly=True,
             )
         else:
-            rc, out, err = run(["dpkg-buildpackage", "-us", "-uc", "-b"], cwd=self.pkg_dir, env=env)
+            rc, out, err = run(cmd, cwd=self.pkg_dir, env=cmd_env)
         self.write_redacted_text(log, out + "\n" + err)
         if rc != 0:
             print(f"      Build log: {log}")
@@ -2052,8 +2110,10 @@ Reply with the diff only."""
             print(f"      Build attempt {attempt}/{attempts}...")
             ok, output = self.build(env, attempt)
             if ok:
-                print("      Build passed.")
-                self.state["stages"]["build"] = {"ok": True, "attempts": attempt}
+                print(f"      Build passed ({self.builder_tool()}).")
+                self.state["stages"]["build"] = {
+                    "ok": True, "attempts": attempt, "builder": self.builder_tool(),
+                }
                 return
             print("      Build failed.")
             if attempt == attempts or not self.repair(attempt, output):
@@ -2123,7 +2183,9 @@ Reply with the diff only."""
             ok, _ = self.build(self.build_env(use, use), 2)
         if ok:
             print("      PGO build passed.")
-            self.state["stages"]["build"] = {"ok": True, "pgo": True}
+            self.state["stages"]["build"] = {
+                "ok": True, "pgo": True, "builder": self.builder_tool(),
+            }
             return
         print("      PGO failed. Falling back to a normal build.")
         self.clean_tree()
@@ -2389,6 +2451,7 @@ Reply with the diff only."""
             "rustflags": build_vars.get("RUSTFLAGS", ""),
             "deb_build_options": build_vars.get("DEB_BUILD_OPTIONS", ""),
             "linker": self.linker_flag or None,
+            "builder": build_stage.get("builder") or self.builder_tool(),
             "plan": dict(self.plan),
             "pgo_build": bool(build_stage.get("pgo")),
             "pgo_workload": getattr(self.args, "pgo_workload", None),
@@ -2730,6 +2793,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument(
         "--cache-keep", type=int, default=DEFAULT_CACHE_KEEP, metavar="N",
         help="keep at most N newest build cache entries per package (default: 3)",
+    )
+    parser.add_argument(
+        "--builder", choices=["auto", "dpkg", "sbuild"],
+        default=os.environ.get("RYZEN_BUILDER", "auto"),
+        help="build command: auto uses sbuild on a host build when installed",
     )
     parser.add_argument(
         "--sandbox", choices=["chroot", "host"], default=os.environ.get("RYZEN_SANDBOX", "chroot"),

@@ -97,6 +97,7 @@ package, and download changes that offline CI cannot see.
 | `--benchmark-cmd CMD` | none | Command to compare stock vs tuned with `hyperfine`. |
 | `--benchmark-runs N` | `10` | Measurement runs per command for `hyperfine`. At least `6` runs are needed for a reliable verdict. |
 | `--cache-keep N` | `3` | Keep at most `N` newest build cache entries per package. Older keys are removed after a new build cache save. |
+| `--builder` | `auto` | Build command: `auto` uses `sbuild` for host builds when it is installed, `sbuild` forces it, `dpkg` uses `dpkg-buildpackage`. |
 | `--sandbox` | `chroot` | `chroot` builds in a clean chroot; `host` builds on the host (not clean). `RYZEN_SANDBOX` sets the default. |
 | `--sysroot DIR` | `WORK_DIR/sysroot/<release>-<arch>` | Clean chroot directory. Reused when it exists. |
 | `--mirror URL` | `http://archive.ubuntu.com/ubuntu` | Ubuntu mirror for the clean chroot and the temporary source list. |
@@ -215,6 +216,17 @@ those `chown` failures into no-ops. Builds never use it. This setup helper needs
 
 The extracted `.deb` files are checked on the host (`dpkg-deb`, `readelf`) and the
 benchmark runs on the host, because the stock binary comes from the host.
+
+## Build tools and local repository
+
+The agent uses these packaging and profiling tools when they are available:
+
+- `sbuild`: with `--builder auto` and `--sandbox host`, the agent runs `sbuild`
+  if it is installed. The agent writes `sbuild.conf` with the tuned compiler and
+  linker flags and passes it through `SBUILD_CONFIG`. `--builder sbuild` forces
+  `sbuild`; `--builder dpkg` keeps `dpkg-buildpackage`. A build in the managed
+  clean chroot uses `dpkg-buildpackage` inside that chroot. `setup_toolchain.sh`
+  installs `sbuild`, `mmdebstrap`, and `uidmap`.
 
 ## What the agent changes
 
