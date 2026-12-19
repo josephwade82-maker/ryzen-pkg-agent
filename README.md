@@ -8,7 +8,7 @@ Ryzen flags were really used, and compares a command between the stock binary an
 the new binary. A failed test fails the run.
 
 Base: **Ubuntu 26.10 (Stonking Stingray)**, the latest Ubuntu release (October 2026).
-Toolchain: GCC 15.2, LLVM/Clang 22, Rust 1.97, Python 3.14, glibc 2.43.
+Toolchain: GCC 15.3, LLVM/Clang 22, Rust 1.97, Python 3.14, glibc 2.44.
 26.10 is an interim release (support ends July 2027). For a long-lived build host,
 use **Ubuntu 26.04 LTS** instead. The scripts also work there (GCC 15.2, LLVM 21, Rust 1.93).
 
@@ -364,7 +364,7 @@ commands, then any build log line. It prints one of three results and saves it i
   A quiet build log, a Rust-only build, or a build with wrapped compiler names
   (for example `x86_64-linux-gnu-gcc-15`) can give `NOT VERIFIED` instead of
   `TUNED`. `TUNED` from a binary record is the strongest evidence.
-- `znver5` needs GCC 14 or newer. Ubuntu 26.10 has GCC 15.2, so all three targets work.
+- `znver5` needs GCC 14 or newer. Ubuntu 26.10 has GCC 15.3, so all three targets work.
 - Binaries built with `-march=znver*` run only on that CPU generation or newer. Before
   the build, the agent compares `--arch` with the CPU flags in `/proc/cpuinfo` and
   stops when flags are missing (for example `znver4` on a Zen 2 CPU, which crashes
