@@ -2,7 +2,9 @@
 """Ryzen package agent: fetch, tune, rebuild and check Ubuntu source packages.
 
 Stages:
-  1. Fetch the source with `apt-get source`.
+  1. Fetch the source with `apt-get source`. If that fails on a host without
+     root or deb-src lines, retry with a temporary APT source list. A local
+     unpacked source directory can be used with --source-dir.
   2. Make a flag plan with an LLM, or use the default flags (--default-flags).
   3. List open CVEs for the fetched version, fetch official patches (Debian
      archive, Ubuntu Launchpad, upstream commit links), check that each patch
@@ -44,6 +46,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -275,6 +278,17 @@ def os_release_field(name: str) -> str:
 
 def host_release() -> str:
     return os_release_field("PRETTY_NAME") or "unknown"
+
+
+def temporary_apt_source_list(series: str, mirror: str) -> str:
+    """Return deb-src lines for a temporary APT source list."""
+    mirror = mirror.rstrip("/")
+    security = "http://security.ubuntu.com/ubuntu" if "archive.ubuntu.com" in mirror else mirror
+    lines = []
+    for base, dist in ((mirror, series), (mirror, series + "-updates"),
+                       (security, series + "-security")):
+        lines.append(f"deb-src {base} {dist} main universe restricted multiverse")
+    return "\n".join(lines) + "\n"
 
 
 class LLM:
@@ -1157,27 +1171,130 @@ class DebianOptimizerAgent:
         self.state["stages"]["build_deps"] = {"ok": True, "installed": specs, "packages": added}
 
     # --- stage 1: fetch ----------------------------------------------------
-    def fetch_source(self) -> None:
-        print(f"[1/7] Fetching source for {self.pkg}...")
+    def _reset_pkg_work(self) -> None:
         if self.pkg_work.exists():
             shutil.rmtree(self.pkg_work)
         self.pkg_work.mkdir(parents=True)
-        rc, out, err = run(["apt-get", "source", self.pkg], cwd=self.pkg_work)
-        if rc != 0:
-            raise RuntimeError(
-                "apt-get source failed. Check that deb-src lines exist in APT sources and "
-                f"that the name is a source package.\n{tail(err or out, 1500)}"
-            )
+
+    def _find_source_dir(self) -> Path:
         found = [
             d for d in self.pkg_work.iterdir()
             if d.is_dir() and (d / "debian" / "control").is_file()
         ]
         if not found:
             raise RuntimeError(f"No source directory with debian/control in {self.pkg_work}")
-        self.pkg_dir = found[0]
-        self.state["stages"]["fetch"] = {"dir": str(self.pkg_dir)}
-        print(f"      Source: {self.pkg_dir}")
+        return found[0]
+
+    def _local_source_dir(self, path: Path) -> Path:
+        source = path.resolve()
+        if not source.is_dir():
+            raise RuntimeError(f"--source-dir is not a directory: {source}")
+        if not (source / "debian" / "control").is_file():
+            candidates = [
+                d for d in sorted(source.iterdir())
+                if d.is_dir() and (d / "debian" / "control").is_file()
+            ]
+            if len(candidates) == 1:
+                source = candidates[0].resolve()
+            else:
+                raise RuntimeError(f"--source-dir has no debian/control: {source}")
+        control = (source / "debian" / "control").read_text(encoding="utf-8", errors="replace")
+        match = re.search(r"^Source:\s*(\S+)", control, re.M)
+        name = match.group(1) if match else ""
+        if not name:
+            changelog = source / "debian" / "changelog"
+            if changelog.is_file():
+                first = changelog.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+                match = re.match(r"^(\S+) \(", first)
+                name = match.group(1) if match else ""
+        if not name:
+            raise RuntimeError(f"Cannot find the source package name in {source / 'debian' / 'control'}")
+        if name != self.pkg:
+            raise RuntimeError(
+                f"--source-dir {source} is source package {name}, not {self.pkg}. "
+                "Pass the same name to --package."
+            )
+        if (source == self.work or self.work in source.parents
+                or source == self.pkg_work or self.pkg_work in source.parents):
+            raise RuntimeError("--source-dir must be outside the work directory")
+        return source
+
+    def _fetch_local_source(self, path: Path) -> None:
+        source = self._local_source_dir(path)
+        self._reset_pkg_work()
+        dest = self.pkg_work / source.name
+        shutil.copytree(source, dest, symlinks=True)
+        self.pkg_dir = dest
+        self.state["stages"]["fetch"] = {
+            "dir": str(self.pkg_dir), "method": "local", "source": str(source),
+        }
+        print(f"      Source: {self.pkg_dir} (local: {source})")
         print(f"      Host: {self.host}")
+
+    def _fetch_with_temp_apt_list(self) -> None:
+        series = self.series
+        if not series:
+            raise RuntimeError(
+                "Cannot detect the host release codename for a temporary APT source list. "
+                "Use --source-dir DIR with a local source tree."
+            )
+        with tempfile.TemporaryDirectory(prefix="ryzen-apt-source-") as tmp_name:
+            tmp = Path(tmp_name)
+            lists = tmp / "lists"
+            cache = tmp / "cache"
+            (lists / "partial").mkdir(parents=True)
+            (cache / "archives" / "partial").mkdir(parents=True)
+            sources = tmp / "sources.list"
+            sources.write_text(temporary_apt_source_list(series, self.args.mirror), encoding="utf-8")
+            opts = [
+                "-o", f"Dir::Etc::sourcelist={sources}",
+                "-o", "Dir::Etc::sourceparts=-",
+                "-o", f"Dir::State::lists={lists}",
+                "-o", f"Dir::Cache={cache}",
+                "-o", "APT::Get::List-Cleanup=0",
+                "-o", "Acquire::Languages=none",
+            ]
+            rc, out, err = run(["apt-get", *opts, "update"], cwd=tmp)
+            (self.pkg_work / "apt-source-update.log").write_text(out + "\n" + err, encoding="utf-8")
+            if rc != 0:
+                raise RuntimeError("temporary apt-get update failed:\n" + tail(err or out, 1200))
+            rc, out, err = run(["apt-get", *opts, "source", self.pkg], cwd=self.pkg_work)
+            (self.pkg_work / "apt-source.log").write_text(out + "\n" + err, encoding="utf-8")
+            if rc != 0:
+                raise RuntimeError("temporary apt-get source failed:\n" + tail(err or out, 1200))
+        self.pkg_dir = self._find_source_dir()
+        self.state["stages"]["fetch"] = {
+            "dir": str(self.pkg_dir), "method": "apt-temp-sources",
+            "series": series, "mirror": self.args.mirror,
+        }
+        print(f"      Source: {self.pkg_dir} (temporary APT source list)")
+        print(f"      Host: {self.host}")
+
+    def fetch_source(self) -> None:
+        print(f"[1/7] Fetching source for {self.pkg}...")
+        if self.args.source_dir:
+            self._fetch_local_source(Path(self.args.source_dir))
+            return
+        self._reset_pkg_work()
+        rc, out, err = run(["apt-get", "source", self.pkg], cwd=self.pkg_work)
+        if rc == 0:
+            self.pkg_dir = self._find_source_dir()
+            self.state["stages"]["fetch"] = {"dir": str(self.pkg_dir), "method": "apt"}
+            print(f"      Source: {self.pkg_dir}")
+            print(f"      Host: {self.host}")
+            return
+        first_error = tail(err or out, 800)
+        print("      apt-get source failed. Retrying with a temporary APT source list...")
+        self._reset_pkg_work()
+        try:
+            self._fetch_with_temp_apt_list()
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"Could not fetch source for {self.pkg}.\n"
+                f"Normal apt-get source failed:\n{first_error}\n"
+                f"Temporary APT source list failed:\n{tail(str(exc), 1200)}\n"
+                "Use --source-dir DIR with a local unpacked source tree, or pass --mirror URL."
+            ) from exc
 
     # --- stage 2: plan -----------------------------------------------------
     def read_deb_file(self, name: str, size: int) -> str:
@@ -1922,6 +2039,10 @@ def parse_args(argv=None) -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--package", "-p", required=True, help="source package name, e.g. gawk")
+    parser.add_argument(
+        "--source-dir",
+        help="local unpacked source directory (with debian/control); skip apt-get source",
+    )
     parser.add_argument("--arch", choices=sorted(ARCHES), default="znver4", help="Ryzen target")
     parser.add_argument("--force-arch", action="store_true", help="build even when this CPU cannot run --arch")
     parser.add_argument(
@@ -1944,7 +2065,10 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="build in a clean chroot (default) or on the host (host libraries can leak)",
     )
     parser.add_argument("--sysroot", help="clean chroot directory (default: <work-dir>/sysroot/<release>-<arch>)")
-    parser.add_argument("--mirror", default="http://archive.ubuntu.com/ubuntu", help="Ubuntu mirror for the clean chroot")
+    parser.add_argument(
+        "--mirror", default="http://archive.ubuntu.com/ubuntu",
+        help="Ubuntu mirror for the clean chroot and temporary source list",
+    )
     return parser.parse_args(argv)
 
 

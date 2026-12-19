@@ -13,7 +13,8 @@ import check_launchpad_fallback as lp
 import cve_patch
 from ryzen_pkg_agent import (
     ChrootLock, CleanChroot, DebianOptimizerAgent, compare_timings, debootstrap_package_file,
-    launchpad_deb_url_allowed, parse_apt_changes, parse_dep_specs, sanitize_flags,
+    launchpad_deb_url_allowed, parse_apt_changes, parse_args, parse_dep_specs, sanitize_flags,
+    temporary_apt_source_list,
 )
 
 
@@ -51,6 +52,135 @@ class ParseDepSpecsTest(unittest.TestCase):
 
     def test_empty_text(self):
         self.assertEqual(parse_dep_specs("  \n"), [])
+
+
+class TemporaryAptSourceListTest(unittest.TestCase):
+    def test_archive_mirror_uses_security_host(self):
+        text = temporary_apt_source_list("noble", "http://archive.ubuntu.com/ubuntu/")
+        self.assertEqual(text.splitlines(), [
+            "deb-src http://archive.ubuntu.com/ubuntu noble main universe restricted multiverse",
+            "deb-src http://archive.ubuntu.com/ubuntu noble-updates main universe restricted multiverse",
+            "deb-src http://security.ubuntu.com/ubuntu noble-security main universe restricted multiverse",
+        ])
+
+    def test_custom_mirror_is_used_for_all_suites(self):
+        text = temporary_apt_source_list("resolute", "http://mirror.example/ubuntu")
+        self.assertNotIn("archive.ubuntu.com", text)
+        self.assertIn("deb-src http://mirror.example/ubuntu resolute-security", text)
+
+
+class FetchSourceTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.work = self.tmp / "work"
+        self.src = self.tmp / "demo-1.0"
+        (self.src / "debian").mkdir(parents=True)
+        (self.src / "debian" / "control").write_text("Source: demo\n\nPackage: demo\n")
+        (self.src / "debian" / "changelog").write_text(
+            "demo (1.0) noble; urgency=low\n\n -- Test <t@example.com>  Thu, 01 Jan 2026 00:00:00 +0000\n"
+        )
+        (self.src / "hello.txt").write_text("hi\n")
+
+    def make_agent(self, *extra: str) -> DebianOptimizerAgent:
+        return DebianOptimizerAgent(parse_args([
+            "--package", "demo", "--work-dir", str(self.work),
+            "--sandbox", "host", "--default-flags", *extra,
+        ]))
+
+    def test_local_source_dir_is_copied(self):
+        agent = self.make_agent("--source-dir", str(self.src))
+        with contextlib.redirect_stdout(io.StringIO()):
+            agent.fetch_source()
+        self.assertEqual(agent.pkg_dir, agent.pkg_work / "demo-1.0")
+        self.assertEqual((agent.pkg_dir / "hello.txt").read_text(), "hi\n")
+        self.assertEqual(agent.state["stages"]["fetch"]["method"], "local")
+        (agent.pkg_dir / "hello.txt").write_text("changed\n")
+        self.assertEqual((self.src / "hello.txt").read_text(), "hi\n")
+
+    def test_local_source_parent_dir_is_found(self):
+        agent = self.make_agent("--source-dir", str(self.tmp))
+        with contextlib.redirect_stdout(io.StringIO()):
+            agent.fetch_source()
+        # self.tmp has one candidate (demo-1.0); work is not created yet.
+        self.assertEqual(agent.pkg_dir.name, "demo-1.0")
+
+    def test_local_source_name_must_match_package(self):
+        (self.src / "debian" / "control").write_text("Source: other\n\nPackage: other\n")
+        agent = self.make_agent("--source-dir", str(self.src))
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError) as ctx:
+                agent.fetch_source()
+        self.assertIn("source package other, not demo", str(ctx.exception))
+
+    def test_local_source_inside_work_is_rejected(self):
+        inner = self.work / "demo" / "src"
+        (inner / "debian").mkdir(parents=True)
+        (inner / "debian" / "control").write_text("Source: demo\n")
+        agent = self.make_agent("--source-dir", str(inner))
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError) as ctx:
+                agent.fetch_source()
+        self.assertIn("outside the work directory", str(ctx.exception))
+        self.assertTrue((inner / "debian" / "control").is_file())
+
+    def test_apt_fetch_falls_back_to_temporary_source_list(self):
+        agent = self.make_agent()
+        calls = []
+        sourcelists = []
+
+        def fake_run(cmd, cwd=None, env=None, stdin_file=None, stdin_text=None):
+            cmd = [str(c) for c in cmd]
+            calls.append(cmd)
+            if cmd == ["apt-get", "source", "demo"]:
+                return 100, "", "E: You must put some 'deb-src' URIs in your sources.list"
+            if len(cmd) == 3 and cmd[:2] == ["apt-get", "source"]:
+                raise AssertionError("fallback should use the temporary options")
+            if cmd[-1] == "update":
+                opt = [a for a in cmd if a.startswith("Dir::Etc::sourcelist=")][0]
+                sourcelist = Path(opt.split("=", 1)[1])
+                sourcelists.append(sourcelist)
+                self.assertTrue(sourcelist.is_file())
+                self.assertIn("deb-src", sourcelist.read_text())
+                self.assertTrue(any(a.startswith("Dir::State::lists=") for a in cmd))
+                return 0, "Fetched lists", ""
+            if len(cmd) > 3 and cmd[-2] == "source":
+                cwd_path = Path(cwd)
+                (cwd_path / "demo-1.0" / "debian").mkdir(parents=True)
+                (cwd_path / "demo-1.0" / "debian" / "control").write_text("Source: demo\n")
+                return 0, "Fetched source", ""
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with mock.patch("ryzen_pkg_agent.run", side_effect=fake_run):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                agent.fetch_source()
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0], ["apt-get", "source", "demo"])
+        self.assertTrue(calls[1][-1] == "update")
+        self.assertTrue(calls[2][-2:] == ["source", "demo"])
+        self.assertEqual(agent.pkg_dir, agent.pkg_work / "demo-1.0")
+        self.assertEqual(agent.state["stages"]["fetch"]["method"], "apt-temp-sources")
+        self.assertIn("temporary APT source list", out.getvalue())
+        self.assertFalse(sourcelists[0].exists())
+        self.assertTrue((agent.pkg_work / "apt-source-update.log").is_file())
+
+    def test_apt_failure_reports_both_errors_and_source_dir_hint(self):
+        agent = self.make_agent()
+
+        def fake_run(cmd, cwd=None, env=None, stdin_file=None, stdin_text=None):
+            if cmd[-1] == "update":
+                return 100, "", "update exploded"
+            return 100, "", "no deb-src"
+
+        with mock.patch("ryzen_pkg_agent.run", side_effect=fake_run):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(RuntimeError) as ctx:
+                    agent.fetch_source()
+        message = str(ctx.exception)
+        self.assertIn("no deb-src", message)
+        self.assertIn("update exploded", message)
+        self.assertIn("--source-dir", message)
 
 
 class CompareTimingsTest(unittest.TestCase):

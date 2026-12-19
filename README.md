@@ -59,6 +59,7 @@ container, builds still cannot see the host's libraries.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--package`, `-p` | required | Source package name (`apt-get source` name). |
+| `--source-dir DIR` | none | Local unpacked source directory with `debian/control`; skip APT. Pass the same name to `--package`. |
 | `--arch` | `znver4` | `znver3`, `znver4`, `znver5`, or `native`. Checked against this CPU first. |
 | `--force-arch` | off | Build even when this CPU lacks the flags for `--arch`. Tests will crash. |
 | `--work-dir` | `/tmp/ryzen_pkg_builder` | Where sources, logs and `.deb` files go (`RYZEN_WORK_DIR` sets the default). |
@@ -73,10 +74,32 @@ container, builds still cannot see the host's libraries.
 | `--benchmark-cmd CMD` | none | Command to compare stock vs tuned with `hyperfine`. |
 | `--sandbox` | `chroot` | `chroot` builds in a clean chroot; `host` builds on the host (not clean). `RYZEN_SANDBOX` sets the default. |
 | `--sysroot DIR` | `WORK_DIR/sysroot/<release>-<arch>` | Clean chroot directory. Reused when it exists. |
-| `--mirror URL` | `http://archive.ubuntu.com/ubuntu` | Ubuntu mirror for the clean chroot. |
+| `--mirror URL` | `http://archive.ubuntu.com/ubuntu` | Ubuntu mirror for the clean chroot and the temporary source list. |
 
 Each run writes `plan.json`, `build-*.log`, `tests.log`, `bench-*.json` and `state.json` in `WORK_DIR/<package>/`.
 `state.json` has `tuned` (`true`, `false`, or `null`), `stages.tests`, and the `stages.flags` details.
+
+## Source fetching
+
+The agent fetches the source code with `apt-get source` on the host. If that
+fails, for example on a host without root or without `deb-src` lines in
+`/etc/apt`, the agent retries with a temporary `deb-src` source list. It writes
+that list, the APT package lists and the APT cache in a temporary directory and
+passes their paths to `apt-get` with `-o` options. It does not change
+`/etc/apt`, needs no root, and removes the temporary directory after the fetch.
+The list uses this host's release codename and the `--mirror` URL (default
+`http://archive.ubuntu.com/ubuntu`). The `fetch` stage in `state.json` records
+`method: apt` or `method: apt-temp-sources`.
+
+To skip APT, pass a local unpacked source directory with `--source-dir DIR`.
+The directory must contain `debian/control`, or contain one subdirectory that
+does. The agent checks that its source package name matches `--package`, copies
+the tree into `WORK_DIR/<package>/`, and records `method: local`. The original
+directory is not changed.
+
+```bash
+python3 ryzen_pkg_agent.py --package hello --source-dir /path/to/hello-2.10 --default-flags
+```
 
 ## Clean chroot
 
