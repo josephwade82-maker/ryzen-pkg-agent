@@ -57,7 +57,10 @@ docker run --rm -it -v "$PWD/work:/work" -e LLM_API_KEY ryzen-agent \
 The image sets `RYZEN_WORK_DIR=/work`, so sources and `.deb` files stay in the mounted volume.
 The image also sets `RYZEN_SANDBOX=host`: the container is already clean, and Docker
 blocks the mounts that the chroot sandbox needs. With `--sandbox host` inside the
-container, builds still cannot see the host's libraries.
+container, builds still cannot see the host's libraries. The image runs as non-root
+user `builder` (UID 1000). Make sure the mounted work directory is writable by that
+user, or add `-u "$(id -u):$(id -g)"`. Package build scripts, tests, and patches run
+in the container, so mount only a dedicated work directory, not sensitive host files.
 
 ## Continuous integration
 
@@ -69,8 +72,8 @@ key. The workflow runs the pipeline check as root (`sudo`) so chroot setup does
 not depend on user namespaces. A separate job builds the `Dockerfile` and runs
 the image entry point with `--help`, so image build breaks show up in CI. The
 `hyperfine` job runs `check_benchmark_real.py` with real hyperfine `1.20.0` and
-`2.0.0` binaries and a tiny compiled C program. If a binary download fails, the
-job prints a warning and skips that version without failing the workflow.
+`2.0.0` binaries and a tiny compiled C program. The job fails if a binary download
+fails or its SHA-256 checksum does not match.
 
 `.github/workflows/weekly-release.yml` runs every Monday at 03:17 UTC and can
 also be started by hand with `workflow_dispatch`. It runs

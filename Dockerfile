@@ -1,5 +1,5 @@
-# Ryzen package agent, based on the latest Ubuntu release (26.10, Stonking Stingray).
-# For a long-term support base, change the tag to ubuntu:26.04.
+# Ryzen package agent, based on Ubuntu 26.10 (Stonking Stingray), an interim release.
+# For a long-term support base, change the tag to ubuntu:26.04 and pin its digest.
 FROM ubuntu:26.10@sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -8,6 +8,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN sed -i -e 's/^Components: .*/Components: main universe restricted multiverse/' \
            -e 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources \
  && apt-get update \
+ && apt-get upgrade -y \
  && apt-get install -y --no-install-recommends \
       build-essential dpkg-dev devscripts debhelper fakeroot quilt \
       ccache mold lld \
@@ -15,11 +16,17 @@ RUN sed -i -e 's/^Components: .*/Components: main universe restricted multiverse
       gcc g++ gfortran clang rustc cargo \
       hyperfine ca-certificates git python3 xz-utils \
       sbuild mmdebstrap uidmap reprepro \
- && rm -rf /var/lib/apt/lists/* \
- && ccache --max-size=5G
+ && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/ryzen-agent
 COPY ryzen_pkg_agent.py cve_patch.py ./
+
+ARG USER_UID=1000
+RUN useradd --create-home --uid "${USER_UID}" --shell /bin/bash builder \
+ && mkdir -p /work \
+ && chown builder:builder /work
+USER builder
+RUN ccache --max-size=5G
 
 # This container is already a clean environment, and Docker blocks the mounts
 # that the chroot sandbox needs. Build directly in the container.
