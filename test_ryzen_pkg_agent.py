@@ -739,7 +739,7 @@ class SecretRedactionTest(unittest.TestCase):
             "https://example.test/v1/chat/completions", 401, "Unauthorized", {},
             io.BytesIO(f"bad key {self.SECRET}".encode("utf-8")),
         )
-        with mock.patch.object(ryzen_pkg_agent.urllib.request, "urlopen", side_effect=error):
+        with mock.patch.object(llm, "_open", side_effect=error):
             with self.assertRaises(RuntimeError) as ctx:
                 llm.chat("system", "user")
         self.assertNotIn(self.SECRET, str(ctx.exception))
@@ -1449,6 +1449,158 @@ class SanitizeFlagsTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             kept = sanitize_flags(raw, "extra_ldflags")
         self.assertEqual(kept, "-O3 -fno-plt -Wl,-z,relro,-z,now")
+
+
+class LLMClientSafetyTest(unittest.TestCase):
+    def test_base_url_requires_https_when_a_request_is_made(self):
+        with mock.patch.dict(os.environ, {
+            "LLM_API_KEY": "k", "LLM_BASE_URL": "http://api.example.com/v1",
+        }):
+            llm = ryzen_pkg_agent.LLM()
+            self.assertEqual(llm.base, "http://api.example.com/v1")
+            with self.assertRaisesRegex(RuntimeError, "HTTPS"):
+                llm._post({"model": "test"})
+        with mock.patch.dict(os.environ, {
+            "LLM_API_KEY": "k", "LLM_BASE_URL": "https://user:pass@api.example.com/v1",
+        }):
+            llm = ryzen_pkg_agent.LLM()
+            with self.assertRaises(RuntimeError):
+                llm._post({"model": "test"})
+        with mock.patch.dict(os.environ, {
+            "LLM_API_KEY": "k", "LLM_BASE_URL": "https://api.example.com/v1/",
+        }):
+            self.assertEqual(ryzen_pkg_agent.LLM().base, "https://api.example.com/v1")
+        with mock.patch.dict(os.environ, {
+            "LLM_API_KEY": "k", "LLM_BASE_URL": "http://127.0.0.1:1234/v1",
+        }):
+            self.assertEqual(ryzen_pkg_agent.LLM().base, "http://127.0.0.1:1234/v1")
+
+    def test_cross_host_redirect_strips_authorization(self):
+        handler = ryzen_pkg_agent._LLMRedirectHandler()
+        req = ryzen_pkg_agent.urllib.request.Request(
+            "https://api.example.com/v1/chat/completions",
+            headers={"Authorization": "Bearer secret", "Content-Type": "application/json"},
+        )
+        moved = handler.redirect_request(
+            req, None, 307, "Temporary Redirect", {},
+            "https://other.example/v1/chat/completions",
+        )
+        self.assertNotIn("Authorization", moved.headers)
+        same = handler.redirect_request(
+            req, None, 307, "Temporary Redirect", {},
+            "https://api.example.com/v2/chat/completions",
+        )
+        self.assertEqual(same.headers.get("Authorization"), "Bearer secret")
+        with self.assertRaises(ryzen_pkg_agent.urllib.error.URLError):
+            handler.redirect_request(
+                req, None, 307, "Temporary Redirect", {},
+                "http://other.example/v1/chat/completions",
+            )
+
+    def test_https_downgrade_redirect_is_blocked(self):
+        handler = ryzen_pkg_agent._LLMRedirectHandler()
+        req = ryzen_pkg_agent.urllib.request.Request(
+            "https://localhost:8443/v1/chat/completions",
+            headers={"Authorization": "Bearer secret"},
+        )
+        with self.assertRaises(ryzen_pkg_agent.urllib.error.URLError):
+            handler.redirect_request(
+                req, None, 307, "Temporary Redirect", {},
+                "http://localhost:8443/v1/chat/completions",
+            )
+
+    def test_redirect_explicit_ports_use_origin(self):
+        handler = ryzen_pkg_agent._LLMRedirectHandler()
+        req = ryzen_pkg_agent.urllib.request.Request(
+            "https://api.example.com/v1/chat/completions",
+            headers={"Authorization": "Bearer secret"},
+        )
+        same = handler.redirect_request(
+            req, None, 307, "Temporary Redirect", {},
+            "https://api.example.com:443/v2/chat/completions",
+        )
+        self.assertEqual(same.headers.get("Authorization"), "Bearer secret")
+        other = handler.redirect_request(
+            req, None, 307, "Temporary Redirect", {},
+            "https://api.example.com:0/v2/chat/completions",
+        )
+        self.assertNotIn("Authorization", other.headers)
+
+    def test_network_errors_become_clean_runtime_errors(self):
+        secret = "sk-test-network-secret"
+        with mock.patch.dict(os.environ, {
+            "LLM_API_KEY": secret, "LLM_BASE_URL": "https://api.example.com/v1",
+        }):
+            llm = ryzen_pkg_agent.LLM()
+        errors = (
+            ryzen_pkg_agent.urllib.error.URLError(f"dns failed for {secret}"),
+            ryzen_pkg_agent.http.client.BadStatusLine("bad status"),
+        )
+        for error in errors:
+            with self.subTest(error=type(error).__name__), \
+                 mock.patch.object(llm, "_open", side_effect=error):
+                with self.assertRaises(RuntimeError) as ctx:
+                    llm._post({"messages": []})
+                message = str(ctx.exception)
+                self.assertIn("LLM request failed", message)
+                self.assertNotIn(secret, message)
+
+    def test_http_error_body_read_failure_becomes_clean_error(self):
+        secret = "sk-test-body-secret"
+        with mock.patch.dict(os.environ, {
+            "LLM_API_KEY": secret, "LLM_BASE_URL": "https://api.example.com/v1",
+        }):
+            llm = ryzen_pkg_agent.LLM()
+
+        class FailingBody(io.BytesIO):
+            def read(self, *args):
+                raise OSError("body read failed")
+
+        error = urllib.error.HTTPError(
+            "https://api.example.com/v1/chat/completions", 502,
+            f"Bad Gateway {secret}", {}, FailingBody(),
+        )
+        with mock.patch.object(llm, "_open", side_effect=error):
+            with self.assertRaises(RuntimeError) as ctx:
+                llm._post({"messages": []})
+        message = str(ctx.exception)
+        self.assertIn("LLM HTTP 502", message)
+        self.assertNotIn(secret, message)
+        self.assertIn("[REDACTED]", message)
+
+    def test_response_parse_errors_become_clean_runtime_errors(self):
+        with mock.patch.dict(os.environ, {
+            "LLM_API_KEY": "k", "LLM_BASE_URL": "https://api.example.com/v1",
+        }):
+            llm = ryzen_pkg_agent.LLM()
+        with mock.patch.object(llm, "_open", return_value=io.BytesIO(b"not json")):
+            with self.assertRaisesRegex(RuntimeError, "LLM request failed"):
+                llm._post({"messages": []})
+        with mock.patch.object(llm, "_open", return_value=io.BytesIO(b"[]")):
+            with self.assertRaisesRegex(RuntimeError, "not a JSON object"):
+                llm._post({"messages": []})
+
+    def test_chat_validates_response_shape(self):
+        with mock.patch.dict(os.environ, {
+            "LLM_API_KEY": "k", "LLM_BASE_URL": "https://api.example.com/v1",
+        }):
+            llm = ryzen_pkg_agent.LLM()
+        bad_payloads = (
+            [],
+            {},
+            {"choices": []},
+            {"choices": [{}]},
+            {"choices": [{"message": {}}]},
+            {"choices": [{"message": {"content": 5}}]},
+        )
+        for payload in bad_payloads:
+            with self.subTest(payload=payload), mock.patch.object(llm, "_post", return_value=payload):
+                with self.assertRaises(RuntimeError):
+                    llm.chat("system", "user")
+        with mock.patch.object(
+            llm, "_post", return_value={"choices": [{"message": {"content": "ok"}}]}
+        ):
+            self.assertEqual(llm.chat("system", "user"), "ok")
 
 
 class TestRunResultTest(unittest.TestCase):

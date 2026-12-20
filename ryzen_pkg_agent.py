@@ -39,6 +39,7 @@ import contextlib
 import fcntl
 import gzip
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -533,6 +534,65 @@ def temporary_apt_source_list(series: str, mirror: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+LOOPBACK_LLM_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _llm_url_allowed(url: str) -> bool:
+    try:
+        parts = urllib.parse.urlsplit(url)
+        parts.port
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host or parts.username or parts.password:
+        return False
+    return parts.scheme == "https" or (
+        parts.scheme == "http" and host in LOOPBACK_LLM_HOSTS
+    )
+
+
+def validate_llm_base_url(url: str) -> str:
+    try:
+        parts = urllib.parse.urlsplit(url)
+        parts.port
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid LLM_BASE_URL: {url!r}") from exc
+    if not _llm_url_allowed(url) or parts.query or parts.fragment:
+        raise RuntimeError(
+            "LLM_BASE_URL must be an HTTPS URL without credentials, query, or fragment "
+            "(plain HTTP is allowed only for localhost)."
+        )
+    return url
+
+
+def _url_origin(url: str) -> tuple[str, str, int | None]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    default_port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    port = parts.port
+    return scheme, (parts.hostname or "").lower().rstrip("."), (
+        port if port is not None else default_port
+    )
+
+
+class _LLMRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _llm_url_allowed(newurl):
+            raise urllib.error.URLError("blocked redirect to an insecure LLM URL")
+        old_origin = _url_origin(req.full_url)
+        new_origin = _url_origin(newurl)
+        if old_origin[0] == "https" and new_origin[0] != "https":
+            raise urllib.error.URLError("blocked HTTPS downgrade redirect")
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        if old_origin != new_origin:
+            for mapping in (new_req.headers, new_req.unredirected_hdrs):
+                for key in [key for key in mapping if key.lower() == "authorization"]:
+                    del mapping[key]
+        return new_req
+
+
 class LLM:
     """Small OpenAI-compatible chat client. Works with any provider with that API."""
 
@@ -554,22 +614,52 @@ class LLM:
                 {"role": "user", "content": user},
             ],
         }
-        return self._post(payload)["choices"][0]["message"]["content"]
+        data = self._post(payload)
+        if not isinstance(data, dict):
+            raise RuntimeError("LLM response is not a JSON object")
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise RuntimeError("LLM response has no choices")
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            raise RuntimeError("LLM response choice is not an object")
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            raise RuntimeError("LLM response choice has no message")
+        content = message.get("content")
+        if not isinstance(content, str):
+            raise RuntimeError("LLM response message has no text content")
+        return content
+
+    def _open(self, req):
+        opener = urllib.request.build_opener(_LLMRedirectHandler)
+        return opener.open(req, timeout=180)
 
     def _post(self, payload: dict) -> dict:
+        base = validate_llm_base_url(self.base)
         req = urllib.request.Request(
-            self.base + "/chat/completions",
+            base + "/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.key}"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp:
-                return json.load(resp)
+            with self._open(req) as resp:
+                data = json.load(resp)
         except urllib.error.HTTPError as exc:
-            detail = redact_secrets(exc.read().decode("utf-8", "replace")[:500], [self.key])
+            try:
+                detail = exc.read(501)[:500].decode("utf-8", "replace")
+            except (OSError, ValueError, http.client.HTTPException):
+                detail = str(exc.reason or "")
+            detail = redact_secrets(detail, [self.key])
             if "temperature" in detail.lower() and "temperature" in payload:
                 return self._post({k: v for k, v in payload.items() if k != "temperature"})
             raise RuntimeError(f"LLM HTTP {exc.code}: {detail}") from exc
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
+            message = redact_secrets(str(exc), [self.key])
+            raise RuntimeError(f"LLM request failed: {message}") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError("LLM response is not a JSON object")
+        return data
 
 
 LAUNCHPAD_DEB_HOSTS = frozenset({"launchpad.net", "launchpadlibrarian.net"})
@@ -2030,6 +2120,8 @@ Rules: do not add -ffast-math, -Ofast, or flags that remove hardening. Use no qu
                     "You are a senior Debian package maintainer and compiler engineer.", prompt
                 )
                 data = json.loads(strip_fences(raw))
+                if not isinstance(data, dict):
+                    raise RuntimeError("LLM plan is not a JSON object")
                 self.plan = {
                     "extra_cflags": sanitize_flags(data.get("extra_cflags", ""), "extra_cflags"),
                     "extra_ldflags": sanitize_flags(data.get("extra_ldflags", ""), "extra_ldflags"),
