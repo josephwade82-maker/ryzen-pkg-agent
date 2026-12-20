@@ -918,6 +918,7 @@ def debootstrap_package_info(packages_text: str) -> tuple[str, str] | None:
 
 
 UBUNTU_KEYRING_PATH = Path("/usr/share/keyrings/ubuntu-archive-keyring.gpg")
+HOST_CA_BUNDLE_PATH = Path("/etc/ssl/certs/ca-certificates.crt")
 
 
 class CleanChroot:
@@ -1058,6 +1059,29 @@ class CleanChroot:
         if not digest:
             raise RuntimeError(f"No SHA-256 checksum for {filename} in {sums_url}")
         return digest
+
+    def _supply_ca_certificates(self) -> None:
+        """Copy the host CA bundle and OpenSSL paths so HTTPS APT sources work."""
+        bundle = self.root / "etc" / "ssl" / "certs" / "ca-certificates.crt"
+        if not bundle.is_file():
+            if not HOST_CA_BUNDLE_PATH.is_file():
+                raise RuntimeError(
+                    "HTTPS APT sources need a CA certificate bundle, but "
+                    f"{HOST_CA_BUNDLE_PATH} is missing on the host. Install ca-certificates."
+                )
+            bundle.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(HOST_CA_BUNDLE_PATH, bundle)
+        ssl_dir = self.root / "usr" / "lib" / "ssl"
+        ssl_dir.mkdir(parents=True, exist_ok=True)
+        for name, target in (("certs", "/etc/ssl/certs"),
+                             ("cert.pem", "/etc/ssl/certs/ca-certificates.crt")):
+            link = ssl_dir / name
+            if link.is_symlink():
+                if os.readlink(link) != target:
+                    link.unlink()
+                    link.symlink_to(target)
+            elif not link.exists():
+                link.symlink_to(target)
 
     def _write_config(self) -> None:
         apt_dir = self.root / "etc" / "apt"
@@ -1281,6 +1305,7 @@ class CleanChroot:
 
     def _finish_bootstrap(self, say=print) -> None:
         self._write_config()
+        self._supply_ca_certificates()
         self._prepare_devices()
         if self.use_preload:
             self._build_preload()

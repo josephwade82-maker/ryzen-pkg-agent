@@ -22,7 +22,16 @@ WORKDIR /opt/ryzen-agent
 COPY ryzen_pkg_agent.py cve_patch.py ./
 
 ARG USER_UID=1000
-RUN useradd --create-home --uid "${USER_UID}" --shell /bin/bash builder \
+RUN existing="$(getent passwd "${USER_UID}" | cut -d: -f1 || true)" \
+ && if [ -n "${existing}" ] && [ "${existing}" != "builder" ]; then \
+      usermod --login builder --home "/home/builder" --move-home --shell /bin/bash "${existing}"; \
+    elif [ -z "${existing}" ]; then \
+      useradd --create-home --uid "${USER_UID}" --shell /bin/bash builder; \
+    fi \
+ && existing_group="$(getent group "${USER_UID}" | cut -d: -f1 || true)" \
+ && if [ -n "${existing_group}" ] && [ "${existing_group}" != "builder" ]; then \
+      groupmod --new-name builder "${existing_group}"; \
+    fi \
  && mkdir -p /work \
  && chown builder:builder /work
 USER builder

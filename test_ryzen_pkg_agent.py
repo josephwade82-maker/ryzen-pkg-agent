@@ -2525,6 +2525,29 @@ class ChrootDownloadVerificationTest(unittest.TestCase):
             text,
         )
 
+    def test_chroot_supplies_ca_certificates_for_https_apt(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = self.make_chroot(tmp)
+        host_bundle = Path(tmp.name) / "host-ca.crt"
+        host_bundle.write_bytes(b"fake ca bundle")
+        with mock.patch.object(ryzen_pkg_agent, "HOST_CA_BUNDLE_PATH", host_bundle):
+            chroot._supply_ca_certificates()
+        bundle = chroot.root / "etc" / "ssl" / "certs" / "ca-certificates.crt"
+        self.assertEqual(bundle.read_bytes(), b"fake ca bundle")
+        ssl_dir = chroot.root / "usr" / "lib" / "ssl"
+        self.assertEqual(os.readlink(ssl_dir / "cert.pem"), "/etc/ssl/certs/ca-certificates.crt")
+        self.assertEqual(os.readlink(ssl_dir / "certs"), "/etc/ssl/certs")
+
+    def test_chroot_ca_certificate_setup_requires_host_bundle(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = self.make_chroot(tmp)
+        missing = Path(tmp.name) / "missing-ca.crt"
+        with mock.patch.object(ryzen_pkg_agent, "HOST_CA_BUNDLE_PATH", missing):
+            with self.assertRaisesRegex(RuntimeError, "CA certificate bundle"):
+                chroot._supply_ca_certificates()
+
     def test_chroot_download_blocks_https_to_http_redirect(self):
         handler = ryzen_pkg_agent._HTTPSOnlyRedirectHandler()
         req = ryzen_pkg_agent.urllib.request.Request("https://archive.ubuntu.com/ubuntu/")
