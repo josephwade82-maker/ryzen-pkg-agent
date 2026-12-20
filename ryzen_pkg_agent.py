@@ -700,6 +700,9 @@ class LLM:
 
 
 LAUNCHPAD_DEB_HOSTS = frozenset({"launchpad.net", "launchpadlibrarian.net"})
+LAUNCHPAD_API = "https://api.launchpad.net/devel/ubuntu/+archive/primary"
+LAUNCHPAD_API_HOSTS = frozenset({"api.launchpad.net"})
+LAUNCHPAD_BINARY_POCKETS = frozenset({"Release", "Updates", "Security"})
 
 
 def launchpad_deb_url_allowed(url: str) -> bool:
@@ -717,6 +720,77 @@ def launchpad_deb_url_allowed(url: str) -> bool:
     if host.lower().rstrip(".") not in LAUNCHPAD_DEB_HOSTS:
         return False
     return cve_patch.url_is_public(url)
+
+
+def launchpad_api_url_allowed(url: str) -> bool:
+    """Allow only HTTPS Launchpad API URLs that resolve to public addresses."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.scheme != "https" or not host or parts.username or parts.password:
+        return False
+    if port not in (None, 443):
+        return False
+    if host.lower().rstrip(".") not in LAUNCHPAD_API_HOSTS:
+        return False
+    return cve_patch.url_is_public(url)
+
+
+def _launchpad_json(url: str):
+    """Fetch JSON from a Launchpad API URL with the safe URL rules."""
+    raw = cve_patch.http_get(url, timeout=30, check=launchpad_api_url_allowed)
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
+def launchpad_binary_digests(name: str, version: str, arch: str, series: str) -> dict[str, str]:
+    """Return filename -> SHA-256 for a superseded Launchpad binary version."""
+    if not series or not arch:
+        return {}
+    query = urllib.parse.urlencode({
+        "ws.op": "getPublishedBinaries", "binary_name": name,
+        "exact_match": "true", "status": "Superseded",
+        "distro_arch_series": f"https://api.launchpad.net/1.0/ubuntu/{series}/{arch}",
+    })
+    data = _launchpad_json(f"{LAUNCHPAD_API}?{query}")
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return {}
+    digests = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("binary_package_version")) != version:
+            continue
+        if entry.get("pocket") not in LAUNCHPAD_BINARY_POCKETS:
+            continue
+        self_link = entry.get("self_link")
+        if not isinstance(self_link, str) or not launchpad_api_url_allowed(self_link):
+            continue
+        files = _launchpad_json(self_link + "?ws.op=binaryFileUrls&include_meta=true")
+        if not isinstance(files, list):
+            continue
+        for item in files:
+            if not isinstance(item, dict):
+                continue
+            url = item.get("url")
+            sha256 = item.get("sha256")
+            if not isinstance(url, str) or not isinstance(sha256, str):
+                continue
+            sha256 = sha256.lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+                continue
+            filename = urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1]
+            if filename:
+                digests[filename] = sha256
+    return digests
 
 
 class ChrootLock:
@@ -1212,8 +1286,13 @@ class CleanChroot:
     def download_old_deb(self, name: str, version: str, dest_dir: Path) -> Path | None:
         """Download an old .deb from Launchpad when APT no longer has the version."""
         clean = version.split(":", 1)[-1]
+        digests = launchpad_binary_digests(name, version, self.arch, self.series)
         for arch in dict.fromkeys((self.arch, "all")):
             fname = f"{name}_{clean}_{arch}.deb"
+            expected_sha256 = digests.get(fname)
+            if not expected_sha256:
+                print(f"      Ignoring {fname}: Launchpad checksum not found")
+                continue
             url = "https://launchpad.net/ubuntu/+archive/primary/+files/" + urllib.parse.quote(
                 fname, safe="+~.-_"
             )
@@ -1221,6 +1300,9 @@ class CleanChroot:
                 url, timeout=60, limit=200_000_000, check=launchpad_deb_url_allowed
             )
             if data is None:
+                continue
+            if hashlib.sha256(data).hexdigest() != expected_sha256:
+                print(f"      Ignoring downloaded file with wrong checksum: {fname}")
                 continue
             dest_dir.mkdir(parents=True, exist_ok=True)
             tmp = dest_dir / (fname + ".part")

@@ -25,7 +25,8 @@ import ryzen_pkg_agent
 import verify_provenance
 from ryzen_pkg_agent import (
     ChrootLock, CleanChroot, DebianOptimizerAgent, benchmark_pin_command, compare_samples,
-    debootstrap_package_file, launchpad_deb_url_allowed, median_confidence_range,
+    debootstrap_package_file, launchpad_api_url_allowed, launchpad_binary_digests,
+    launchpad_deb_url_allowed, median_confidence_range,
     parse_apt_changes, parse_args, parse_dep_specs, parse_hyperfine_samples, sanitize_flags,
     temporary_apt_source_list,
 )
@@ -2570,13 +2571,17 @@ class DownloadOldDebTest(unittest.TestCase):
 
     def test_download_verifies_metadata_and_url_rules(self):
         metadata = "Package: zlib1g\nVersion: 1:1.3\nArchitecture: amd64\n"
+        digest = hashlib.sha256(b"deb").hexdigest()
         with mock.patch.object(cve_patch, "http_get", return_value=b"deb") as get, \
              mock.patch.object(cve_patch, "url_is_public", return_value=True), \
+             mock.patch.object(ryzen_pkg_agent, "launchpad_binary_digests",
+                               return_value={"zlib1g_1.3_amd64.deb": digest}) as digests, \
              mock.patch("ryzen_pkg_agent.run", return_value=(0, metadata, "")) as dpkg:
             path = self.chroot.download_old_deb("zlib1g", "1:1.3", self.dest)
         self.assertEqual(path, self.dest / "zlib1g_1.3_amd64.deb")
         self.assertEqual(path.read_bytes(), b"deb")
         self.assertFalse((self.dest / "zlib1g_1.3_amd64.deb.part").exists())
+        digests.assert_called_once_with("zlib1g", "1:1.3", "amd64", "noble")
         args, kwargs = get.call_args
         self.assertEqual(
             args[0], "https://launchpad.net/ubuntu/+archive/primary/+files/zlib1g_1.3_amd64.deb"
@@ -2595,11 +2600,56 @@ class DownloadOldDebTest(unittest.TestCase):
             self.assertFalse(launchpad_deb_url_allowed("https://launchpad.net:8443/x.deb"))
             self.assertFalse(launchpad_deb_url_allowed("https://user@launchpad.net/x.deb"))
 
+    def test_launchpad_api_url_rules_require_https_api_host(self):
+        with mock.patch.object(cve_patch, "url_is_public", return_value=True):
+            self.assertTrue(launchpad_api_url_allowed(
+                "https://api.launchpad.net/devel/ubuntu/+archive/primary"
+            ))
+            self.assertFalse(launchpad_api_url_allowed("http://api.launchpad.net/x"))
+            self.assertFalse(launchpad_api_url_allowed("https://launchpad.net/x"))
+            self.assertFalse(launchpad_api_url_allowed("https://example.com/x"))
+            self.assertFalse(launchpad_api_url_allowed("https://api.launchpad.net:8443/x"))
+            self.assertFalse(launchpad_api_url_allowed("https://user@api.launchpad.net/x"))
+
+    def test_launchpad_binary_digests_reads_file_metadata(self):
+        entries = {"entries": [
+            {"binary_package_version": "1:1.3", "pocket": "Release",
+             "self_link": "https://api.launchpad.net/devel/ubuntu/+archive/primary/+binarypub/1"},
+            {"binary_package_version": "9.9", "pocket": "Release",
+             "self_link": "https://api.launchpad.net/devel/ubuntu/+archive/primary/+binarypub/2"},
+            {"binary_package_version": "1:1.3", "pocket": "Proposed",
+             "self_link": "https://api.launchpad.net/devel/ubuntu/+archive/primary/+binarypub/3"},
+            {"binary_package_version": "1:1.3", "pocket": "Updates",
+             "self_link": "https://example.com/+binarypub/4"},
+        ]}
+        digest = "ab" * 32
+        files = [
+            {"url": "https://launchpad.net/ubuntu/+archive/primary/+files/zlib1g_1.3_amd64.deb",
+             "sha256": digest.upper()},
+            {"url": "https://launchpad.net/ubuntu/+archive/primary/+files/zlib1g_1.3_all.deb",
+             "sha256": "bad"},
+        ]
+        with mock.patch.object(cve_patch, "http_get",
+                               side_effect=[json.dumps(entries).encode(),
+                                            json.dumps(files).encode()]) as get, \
+             mock.patch.object(cve_patch, "url_is_public", return_value=True):
+            result = launchpad_binary_digests("zlib1g", "1:1.3", "amd64", "plucky")
+        self.assertEqual(result, {"zlib1g_1.3_amd64.deb": digest})
+        self.assertEqual(get.call_count, 2)
+        self.assertIn("status=Superseded", get.call_args_list[0].args[0])
+        self.assertIn("binaryFileUrls&include_meta=true", get.call_args_list[1].args[0])
+        with mock.patch.object(cve_patch, "http_get", return_value=b"not json"), \
+             mock.patch.object(cve_patch, "url_is_public", return_value=True):
+            self.assertEqual(launchpad_binary_digests("zlib1g", "1:1.3", "amd64", "plucky"), {})
+
     def test_download_rejects_wrong_metadata_and_tries_all_arch(self):
         wrong = "Package: zlib1g\nVersion: 9.9\nArchitecture: amd64\n"
         right = "Package: zlib1g\nVersion: 1:1.3\nArchitecture: all\n"
+        digest = hashlib.sha256(b"deb").hexdigest()
+        digests = {"zlib1g_1.3_amd64.deb": digest, "zlib1g_1.3_all.deb": digest}
         with mock.patch.object(cve_patch, "http_get", return_value=b"deb") as get, \
              mock.patch.object(cve_patch, "url_is_public", return_value=True), \
+             mock.patch.object(ryzen_pkg_agent, "launchpad_binary_digests", return_value=digests), \
              mock.patch("ryzen_pkg_agent.run", side_effect=[(0, wrong, ""), (0, right, "")]):
             path = self.chroot.download_old_deb("zlib1g", "1:1.3", self.dest)
         self.assertEqual(path, self.dest / "zlib1g_1.3_all.deb")
@@ -2607,9 +2657,28 @@ class DownloadOldDebTest(unittest.TestCase):
         self.assertFalse((self.dest / "zlib1g_1.3_amd64.deb.part").exists())
         self.assertFalse((self.dest / "zlib1g_1.3_amd64.deb").exists())
 
+    def test_download_rejects_wrong_or_missing_checksum(self):
+        wrong = hashlib.sha256(b"other").hexdigest()
+        with mock.patch.object(cve_patch, "http_get", return_value=b"deb") as get, \
+             mock.patch.object(cve_patch, "url_is_public", return_value=True), \
+             mock.patch.object(ryzen_pkg_agent, "launchpad_binary_digests",
+                               return_value={"zlib1g_1.3_amd64.deb": wrong}), \
+             mock.patch("ryzen_pkg_agent.run") as dpkg:
+            self.assertIsNone(self.chroot.download_old_deb("zlib1g", "1:1.3", self.dest))
+        self.assertEqual(get.call_count, 1)
+        dpkg.assert_not_called()
+        self.assertFalse((self.dest / "zlib1g_1.3_amd64.deb.part").exists())
+        with mock.patch.object(cve_patch, "http_get") as get, \
+             mock.patch.object(ryzen_pkg_agent, "launchpad_binary_digests", return_value={}):
+            self.assertIsNone(self.chroot.download_old_deb("zlib1g", "1:1.3", self.dest))
+        get.assert_not_called()
+
     def test_download_returns_none_and_removes_part_file_on_write_error(self):
+        digest = hashlib.sha256(b"deb").hexdigest()
         with mock.patch.object(cve_patch, "http_get", return_value=b"deb"), \
              mock.patch.object(cve_patch, "url_is_public", return_value=True), \
+             mock.patch.object(ryzen_pkg_agent, "launchpad_binary_digests",
+                               return_value={"zlib1g_1.3_amd64.deb": digest}), \
              mock.patch.object(Path, "write_bytes", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 self.chroot.download_old_deb("zlib1g", "1:1.3", self.dest)
