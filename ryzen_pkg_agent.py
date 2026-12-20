@@ -60,6 +60,8 @@ from pathlib import Path
 
 import cve_patch
 
+clean_host_env = cve_patch.clean_host_env
+
 ARCHES = {
     "znver3": "Zen 3 (Ryzen 5000)",
     "znver4": "Zen 4 (Ryzen 7000)",
@@ -138,7 +140,6 @@ DEFAULT_PLAN = {
 
 SAFE_FLAG_RE = re.compile(r"^[A-Za-z0-9_+=,.-]+$")
 DEB_PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+$")
-SECRET_ENV_NAMES = ("LLM_API_KEY",)
 
 # A C/C++/Fortran compile command in a build log. Link lines do not match.
 COMPILE_RE = re.compile(
@@ -329,14 +330,6 @@ def source_tree_hash(root: Path) -> str:
     return digest.hexdigest()
 
 
-def clean_host_env() -> dict[str, str]:
-    """Return a copy of the host environment without secret variables."""
-    env = os.environ.copy()
-    for name in SECRET_ENV_NAMES:
-        env.pop(name, None)
-    return env
-
-
 def require_https_url(url: str) -> str:
     """Return url as HTTPS, or raise RuntimeError for an unsafe scheme."""
     parts = urllib.parse.urlsplit(url)
@@ -352,6 +345,14 @@ class _HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         if urllib.parse.urlsplit(newurl).scheme.lower() != "https":
             raise urllib.error.URLError("blocked redirect to a non-HTTPS URL")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _resolved_within(path: Path, root: Path) -> bool:
+    """Return True when path is not a symlink and resolves inside root."""
+    try:
+        return not path.is_symlink() and path.resolve().is_relative_to(root.resolve())
+    except OSError:
+        return False
 
 
 def https_urlopen(url: str, timeout: float = 60):
@@ -743,8 +744,8 @@ LAUNCHPAD_API_HOSTS = frozenset({"api.launchpad.net"})
 LAUNCHPAD_BINARY_POCKETS = frozenset({"Release", "Updates", "Security"})
 
 
-def launchpad_deb_url_allowed(url: str) -> bool:
-    """Allow only HTTPS Launchpad file URLs that resolve to public addresses."""
+def _launchpad_url_allowed(url: str, hosts: frozenset[str]) -> bool:
+    """Allow only HTTPS URLs on the given hosts that resolve to public addresses."""
     try:
         parts = urllib.parse.urlsplit(url)
         host = parts.hostname
@@ -755,26 +756,19 @@ def launchpad_deb_url_allowed(url: str) -> bool:
         return False
     if port not in (None, 443):
         return False
-    if host.lower().rstrip(".") not in LAUNCHPAD_DEB_HOSTS:
+    if host.lower().rstrip(".") not in hosts:
         return False
     return cve_patch.url_is_public(url)
+
+
+def launchpad_deb_url_allowed(url: str) -> bool:
+    """Allow only HTTPS Launchpad file URLs that resolve to public addresses."""
+    return _launchpad_url_allowed(url, LAUNCHPAD_DEB_HOSTS)
 
 
 def launchpad_api_url_allowed(url: str) -> bool:
     """Allow only HTTPS Launchpad API URLs that resolve to public addresses."""
-    try:
-        parts = urllib.parse.urlsplit(url)
-        host = parts.hostname
-        port = parts.port
-    except ValueError:
-        return False
-    if parts.scheme != "https" or not host or parts.username or parts.password:
-        return False
-    if port not in (None, 443):
-        return False
-    if host.lower().rstrip(".") not in LAUNCHPAD_API_HOSTS:
-        return False
-    return cve_patch.url_is_public(url)
+    return _launchpad_url_allowed(url, LAUNCHPAD_API_HOSTS)
 
 
 def _launchpad_json(url: str):
@@ -1161,41 +1155,41 @@ class CleanChroot:
         filename, expected = self._mirror_package_info(package)
         mirror = require_https_url(self.mirror)
         deb_url = f"{mirror}/{filename.lstrip('/')}"
-        deb = self.state_dir / f"{package}.deb"
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{package}.", suffix=".deb", dir=self.state_dir
+        )
+        os.close(fd)
+        deb = Path(tmp_name)
         try:
-            with https_urlopen(deb_url, timeout=120) as resp, open(deb, "wb") as fh:
-                shutil.copyfileobj(resp, fh)
-        except (urllib.error.URLError, OSError) as exc:
+            try:
+                with https_urlopen(deb_url, timeout=120) as resp, open(deb, "wb") as fh:
+                    shutil.copyfileobj(resp, fh)
+            except (urllib.error.URLError, OSError) as exc:
+                raise RuntimeError(f"Could not download {package} from {deb_url}: {exc}") from exc
+            if len(expected) == 64:
+                actual = sha256_file(deb)
+                label = "SHA-256"
+            else:
+                actual = sha512_file(deb)
+                label = "SHA-512"
+            if actual != expected:
+                raise RuntimeError(
+                    f"{package} {label} checksum mismatch for {deb_url}: "
+                    f"expected {expected}, got {actual}"
+                )
+            return deb
+        except BaseException:
             deb.unlink(missing_ok=True)
-            raise RuntimeError(f"Could not download {package} from {deb_url}: {exc}") from exc
-        if len(expected) == 64:
-            actual = sha256_file(deb)
-            label = "SHA-256"
-        else:
-            actual = sha512_file(deb)
-            label = "SHA-512"
-        if actual != expected:
-            deb.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"{package} {label} checksum mismatch for {deb_url}: "
-                f"expected {expected}, got {actual}"
-            )
-        return deb
+            raise
 
     def _extract_mirror_package(self, package: str, extract: Path) -> None:
         """Download, verify and atomically extract a mirror package into extract."""
         deb = self._download_mirror_package(package)
-        tmp = extract.with_name(f".{extract.name}.{os.getpid()}.tmp")
-        if tmp.is_symlink() or tmp.is_file():
-            tmp.unlink()
-        elif tmp.exists():
-            shutil.rmtree(tmp)
+        tmp: Path | None = None
         try:
-            try:
-                rc, out, err = run(["dpkg-deb", "-x", str(deb), str(tmp)])
-            finally:
-                deb.unlink(missing_ok=True)
+            tmp = Path(tempfile.mkdtemp(prefix=f".{extract.name}.", dir=extract.parent))
+            rc, out, err = run(["dpkg-deb", "-x", str(deb), str(tmp)])
             if rc != 0:
                 raise RuntimeError(f"Could not extract {package}: " + tail(err or out, 600))
             if extract.is_symlink() or extract.is_file():
@@ -1203,12 +1197,11 @@ class CleanChroot:
             elif extract.exists():
                 shutil.rmtree(extract)
             tmp.replace(extract)
-        except BaseException:
-            if tmp.is_symlink() or tmp.is_file():
-                tmp.unlink(missing_ok=True)
-            else:
+            tmp = None
+        finally:
+            deb.unlink(missing_ok=True)
+            if tmp is not None:
                 shutil.rmtree(tmp, ignore_errors=True)
-            raise
 
     def _debootstrap_from_mirror(self, say=print) -> tuple[Path, Path]:
         """Download and extract debootstrap for this Ubuntu release."""
@@ -1216,7 +1209,14 @@ class CleanChroot:
         script = extract / "usr" / "sbin" / "debootstrap"
         db_dir = extract / "usr" / "share" / "debootstrap"
         complete = extract / ".ryzen-complete"
-        if script.is_file() and db_dir.is_dir() and complete.is_file():
+        cached = (
+            not extract.is_symlink()
+            and _resolved_within(script, self.state_dir)
+            and _resolved_within(db_dir, self.state_dir)
+            and _resolved_within(complete, self.state_dir)
+            and script.is_file() and db_dir.is_dir() and complete.is_file()
+        )
+        if cached:
             return script, db_dir
         say("      Downloading debootstrap from the mirror ...")
         self._extract_mirror_package("debootstrap", extract)
@@ -1229,7 +1229,7 @@ class CleanChroot:
     def _supply_ubuntu_keyring(self, say=print) -> Path:
         """Extract the Ubuntu keyring package from the mirror."""
         supplied = self.state_dir / "ubuntu-archive-keyring.gpg"
-        if supplied.is_file():
+        if _resolved_within(supplied, self.state_dir) and supplied.is_file():
             return supplied
         say("      Downloading ubuntu-keyring from the mirror ...")
         extract = self.state_dir / "ubuntu-keyring-root"
@@ -1342,26 +1342,34 @@ class CleanChroot:
             return True
         say(f"      Downloading {url.rsplit('/', 1)[-1]} ...")
         self.root.parent.mkdir(parents=True, exist_ok=True)
-        tarball = self.root.parent / f".ubuntu-base-{self.series}-{self.arch}.tar.gz"
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".ubuntu-base-{self.series}-{self.arch}.",
+            suffix=".tar.gz", dir=self.root.parent,
+        )
+        os.close(fd)
+        tarball = Path(tmp_name)
         try:
-            with https_urlopen(url, timeout=180) as resp, open(tarball, "wb") as fh:
-                shutil.copyfileobj(resp, fh)
-        except (urllib.error.URLError, OSError) as exc:
-            raise RuntimeError(f"Could not download the Ubuntu base image: {exc}") from exc
-        actual_sha256 = sha256_file(tarball)
-        if actual_sha256 != expected_sha256:
+            try:
+                with https_urlopen(url, timeout=180) as resp, open(tarball, "wb") as fh:
+                    shutil.copyfileobj(resp, fh)
+            except (urllib.error.URLError, OSError) as exc:
+                raise RuntimeError(f"Could not download the Ubuntu base image: {exc}") from exc
+            actual_sha256 = sha256_file(tarball)
+            if actual_sha256 != expected_sha256:
+                raise RuntimeError(
+                    f"Ubuntu base image checksum mismatch for {url.rsplit('/', 1)[-1]}: "
+                    f"expected {expected_sha256}, got {actual_sha256}"
+                )
+            if self.root.is_symlink() or self.root.is_file():
+                self.root.unlink()
+            elif self.root.exists():
+                shutil.rmtree(self.root)
+            self.root.mkdir(parents=True)
+            rc, out, err = run(["tar", "-xzf", str(tarball), "-C", str(self.root)])
+            if rc != 0:
+                raise RuntimeError("Could not extract the Ubuntu base image: " + tail(err or out, 800))
+        finally:
             tarball.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"Ubuntu base image checksum mismatch for {url.rsplit('/', 1)[-1]}: "
-                f"expected {expected_sha256}, got {actual_sha256}"
-            )
-        if self.root.exists():
-            shutil.rmtree(self.root)
-        self.root.mkdir(parents=True)
-        rc, out, err = run(["tar", "-xzf", str(tarball), "-C", str(self.root)])
-        tarball.unlink(missing_ok=True)
-        if rc != 0:
-            raise RuntimeError("Could not extract the Ubuntu base image: " + tail(err or out, 800))
         self._finish_bootstrap(say)
         return True
 
@@ -1451,7 +1459,11 @@ class CleanChroot:
                 print(f"      Ignoring downloaded file with wrong checksum: {fname}")
                 continue
             dest_dir.mkdir(parents=True, exist_ok=True)
-            tmp = dest_dir / (fname + ".part")
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{fname}.", suffix=".part", dir=dest_dir
+            )
+            os.close(fd)
+            tmp = Path(tmp_name)
             try:
                 tmp.write_bytes(data)
                 rc, out, _ = run(["dpkg-deb", "-f", str(tmp), "Package", "Version", "Architecture"])
@@ -2122,9 +2134,16 @@ class DebianOptimizerAgent:
         path = self.chroot_journal_path()
         if path is None:
             return
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(self.redacted_json(data), encoding="utf-8")
-        tmp.replace(path)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+        )
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(self.redacted_json(data))
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def save_chroot_baseline(self) -> dict[str, str] | None:
         """Save installed package versions before apt-get satisfy.

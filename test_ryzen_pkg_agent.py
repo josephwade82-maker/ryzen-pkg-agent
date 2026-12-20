@@ -1917,6 +1917,15 @@ class ChrootJournalTest(unittest.TestCase):
                 pass
         self.assertEqual(target.read_text(encoding="utf-8"), "keep")
 
+    def test_journal_write_does_not_follow_fixed_temp_symlink(self):
+        target = self.root / "target.txt"
+        target.write_text("keep", encoding="utf-8")
+        (self.root / ".ryzen-build-deps.json.tmp").symlink_to(target)
+        self.agent.update_chroot_journal(["help2man"], {})
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+        data = json.loads(self.journal.read_text(encoding="utf-8"))
+        self.assertEqual(data["added"], ["help2man"])
+
     def test_update_merges_and_keeps_first_version(self):
         self.agent.update_chroot_journal(["help2man"], {"libc6": "2.39-0ubuntu8"})
         self.agent.update_chroot_journal(["texinfo", "help2man"], {"libc6": "2.40-1", "gcc": "15"})
@@ -2387,6 +2396,68 @@ class ChrootDownloadVerificationTest(unittest.TestCase):
                 chroot._debootstrap_from_mirror(say=lambda *_: None)
         run_mock.assert_not_called()
         self.assertFalse((chroot.state_dir / "debootstrap.deb").exists())
+
+    def test_debootstrap_cache_rejects_symlinked_root(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = self.make_chroot(tmp)
+        external = Path(tmp.name) / "external-debootstrap"
+        script = external / "usr" / "sbin" / "debootstrap"
+        script.parent.mkdir(parents=True)
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
+        (external / "usr" / "share" / "debootstrap").mkdir(parents=True)
+        (external / ".ryzen-complete").write_text("ok\n", encoding="utf-8")
+        chroot.state_dir.mkdir(parents=True)
+        (chroot.state_dir / "debootstrap-root").symlink_to(external)
+        with mock.patch.object(
+            chroot, "_extract_mirror_package", side_effect=RuntimeError("must redownload")
+        ) as extract:
+            with self.assertRaisesRegex(RuntimeError, "must redownload"):
+                chroot._debootstrap_from_mirror(say=lambda *_: None)
+        extract.assert_called_once_with("debootstrap", chroot.state_dir / "debootstrap-root")
+
+    def test_supplied_keyring_rejects_symlinked_cache(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = self.make_chroot(tmp)
+        chroot.state_dir.mkdir(parents=True)
+        external = Path(tmp.name) / "external-keyring.gpg"
+        external.write_bytes(b"untrusted keyring")
+        (chroot.state_dir / "ubuntu-archive-keyring.gpg").symlink_to(external)
+        with mock.patch.object(
+            chroot, "_extract_mirror_package", side_effect=RuntimeError("must redownload")
+        ) as extract:
+            with self.assertRaisesRegex(RuntimeError, "must redownload"):
+                chroot._supply_ubuntu_keyring(say=lambda *_: None)
+        extract.assert_called_once_with("ubuntu-keyring", chroot.state_dir / "ubuntu-keyring-root")
+
+    def test_mirror_download_does_not_follow_fixed_deb_symlink(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = self.make_chroot(tmp)
+        deb_data = b"fake debootstrap package"
+        digest = hashlib.sha256(deb_data).hexdigest()
+        packages_gz, _ = self._debootstrap_fixture(chroot, deb_data, digest)
+        chroot.state_dir.mkdir(parents=True)
+        external = Path(tmp.name) / "external-target"
+        external.write_bytes(b"keep")
+        (chroot.state_dir / "debootstrap.deb").symlink_to(external)
+
+        def fake_urlopen(url, timeout=None):
+            if url.endswith("/Packages.gz"):
+                return FakeUrlResponse(packages_gz)
+            if url.endswith("/debootstrap_1.0.140_all.deb"):
+                return FakeUrlResponse(deb_data)
+            raise AssertionError(url)
+
+        with mock.patch("ryzen_pkg_agent.https_urlopen", side_effect=fake_urlopen):
+            deb = chroot._download_mirror_package("debootstrap")
+        try:
+            self.assertEqual(deb.read_bytes(), deb_data)
+            self.assertNotEqual(deb.name, "debootstrap.deb")
+            self.assertEqual(external.read_bytes(), b"keep")
+        finally:
+            deb.unlink(missing_ok=True)
 
     def test_debootstrap_command_uses_https_without_skipping_gpg(self):
         tmp = tempfile.TemporaryDirectory()
@@ -2901,6 +2972,22 @@ class DownloadOldDebTest(unittest.TestCase):
              mock.patch.object(ryzen_pkg_agent, "launchpad_binary_digests", return_value={}):
             self.assertIsNone(self.chroot.download_old_deb("zlib1g", "1:1.3", self.dest))
         get.assert_not_called()
+
+    def test_download_does_not_follow_fixed_part_symlink(self):
+        metadata = "Package: zlib1g\nVersion: 1:1.3\nArchitecture: amd64\n"
+        digest = hashlib.sha256(b"deb").hexdigest()
+        self.dest.mkdir(parents=True)
+        external = self.root / "external-target"
+        external.write_bytes(b"keep")
+        (self.dest / "zlib1g_1.3_amd64.deb.part").symlink_to(external)
+        with mock.patch.object(cve_patch, "http_get", return_value=b"deb"), \
+             mock.patch.object(cve_patch, "url_is_public", return_value=True), \
+             mock.patch.object(ryzen_pkg_agent, "launchpad_binary_digests",
+                               return_value={"zlib1g_1.3_amd64.deb": digest}), \
+             mock.patch("ryzen_pkg_agent.run", return_value=(0, metadata, "")):
+            path = self.chroot.download_old_deb("zlib1g", "1:1.3", self.dest)
+        self.assertEqual(path, self.dest / "zlib1g_1.3_amd64.deb")
+        self.assertEqual(external.read_bytes(), b"keep")
 
     def test_download_returns_none_and_removes_part_file_on_write_error(self):
         digest = hashlib.sha256(b"deb").hexdigest()

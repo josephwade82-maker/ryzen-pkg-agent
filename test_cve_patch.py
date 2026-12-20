@@ -148,6 +148,28 @@ class OpenCvesReleaseTest(unittest.TestCase):
         results = cve_patch.open_cves("demo", "2.0-1", tracker, release="noble")
         self.assertEqual(results, [])
 
+    def test_malformed_nested_tracker_data_is_skipped(self):
+        tracker = {
+            "demo": {
+                "CVE-2024-0001": {"releases": ["bad"]},
+                "CVE-2024-0002": {"releases": "bad"},
+                "CVE-2024-0003": ["bad"],
+                "CVE-2024-0004": {
+                    "description": ["bad"],
+                    "releases": {"trixie": ["bad"]},
+                },
+            }
+        }
+        results = cve_patch.open_cves("demo", "2.0-1", tracker, release="trixie")
+        self.assertEqual(
+            [entry["cve"] for entry in results],
+            ["CVE-2024-0004", "CVE-2024-0002", "CVE-2024-0001"],
+        )
+        self.assertTrue(all(entry["fixed_version"] is None for entry in results))
+        self.assertEqual(results[0]["description"], "")
+        self.assertEqual(cve_patch.open_cves("demo", "2.0-1", {"demo": ["bad"]}, release="trixie"), [])
+        self.assertEqual(cve_patch.open_cves("demo", "2.0-1", ["bad"], release="trixie"), [])
+
     def test_debian_release_reads_codename(self):
         with mock.patch.object(Path, "read_text", return_value="trixie/sid\n"):
             self.assertEqual(cve_patch.debian_release(), "trixie")

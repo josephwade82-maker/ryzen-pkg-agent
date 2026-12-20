@@ -173,11 +173,18 @@ def http_get(url: str, timeout: int = 60, limit: int | None = None, check=None) 
         return None
 
 
-def _host_env() -> dict[str, str]:
-    """Return a host environment without the LLM API key."""
+SECRET_ENV_NAMES = ("LLM_API_KEY",)
+
+
+def clean_host_env() -> dict[str, str]:
+    """Return a copy of the host environment without secret variables."""
     env = os.environ.copy()
-    env.pop("LLM_API_KEY", None)
+    for name in SECRET_ENV_NAMES:
+        env.pop(name, None)
     return env
+
+
+_host_env = clean_host_env
 
 
 def dpkg_compare(a: str, op: str, b: str) -> bool:
@@ -258,19 +265,29 @@ def open_cves(pkg: str, version: str, tracker: dict, release: str | None = None)
     a lower fixed version from hiding the CVE for the current release. If the
     tracker has no entry for that release, use all releases.
     """
+    if not isinstance(tracker, dict):
+        return []
     if release is None:
         release = debian_release()
     wanted = release.lower() if release else None
     out = []
-    entries = tracker.get(pkg) or {}
+    entries = tracker.get(pkg)
+    if not isinstance(entries, dict):
+        return []
     for cve in sorted(entries, reverse=True):
-        info = entries[cve] or {}
-        releases = info.get("releases") or {}
+        info = entries.get(cve)
+        if not isinstance(info, dict):
+            continue
+        releases = info.get("releases")
+        if not isinstance(releases, dict):
+            releases = {}
         selected = [releases[wanted]] if wanted and wanted in releases else list(releases.values())
         fixed = []
         unresolved = False
         for rel in selected:
-            rel = rel or {}
+            if not isinstance(rel, dict):
+                unresolved = True
+                continue
             fv = rel.get("fixed_version")
             if rel.get("status") == "resolved" and fv not in (None, "", "0"):
                 fixed.append(fv)
@@ -280,9 +297,12 @@ def open_cves(pkg: str, version: str, tracker: dict, release: str | None = None)
                 and all(dpkg_compare(version, "ge", fv) for fv in fixed)):
             continue
         newer = sort_versions([fv for fv in fixed if dpkg_compare(fv, "gt", version)])
+        description = info.get("description")
+        if not isinstance(description, str):
+            description = ""
         out.append({
             "cve": cve,
-            "description": (info.get("description") or "")[:200],
+            "description": description[:200],
             "fixed_version": newer[0] if newer else None,
         })
     return out
