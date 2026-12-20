@@ -1440,6 +1440,16 @@ class SanitizeFlagsTest(unittest.TestCase):
         self.assertEqual(kept, "-O3")
         self.assertIn("unsafe token", out.getvalue())
 
+    def test_drops_path_and_hardening_flags(self):
+        raw = (
+            "-O3 -fplugin=/tmp/x.so -specs=/tmp/s -B/tmp -no-pie -fno-pie "
+            "-fcf-protection=none -Wl,-z,execstack -Wl,-z,norelro "
+            "-Wl,-rpath,/tmp -I/tmp -fno-plt -Wl,-z,relro,-z,now"
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            kept = sanitize_flags(raw, "extra_ldflags")
+        self.assertEqual(kept, "-O3 -fno-plt -Wl,-z,relro,-z,now")
+
 
 class TestRunResultTest(unittest.TestCase):
     def test_failed_command(self):

@@ -99,6 +99,31 @@ DENY_PREFIXES = (
     "-U_FORTIFY_SOURCE",
     "-D_FORTIFY_SOURCE=0",
     "-fno-hardened",
+    "-fplugin",
+    "-specs=",
+    "-B",
+    "-L",
+    "-I",
+    "-isystem",
+    "-iquote",
+    "-idirafter",
+    "-no-pie",
+    "-nopie",
+    "-fno-pie",
+    "-fno-PIE",
+    "-fno-pic",
+    "-fno-PIC",
+    "-fcf-protection=none",
+    "-fno-cf-protection",
+    "-z",
+    "--execstack",
+    "--no-relro",
+    "-Wl,-z,execstack",
+    "-Wl,--execstack",
+    "-Wl,-z,norelro",
+    "-Wl,--no-relro",
+    "-Wl,-rpath",
+    "-Wl,--dynamic-linker",
 )
 
 DEFAULT_PLAN = {
@@ -109,7 +134,7 @@ DEFAULT_PLAN = {
     "notes": "Default plan. No LLM was used for this package.",
 }
 
-SAFE_FLAG_RE = re.compile(r"^[A-Za-z0-9_+=,./:@%-]+$")
+SAFE_FLAG_RE = re.compile(r"^[A-Za-z0-9_+=,.-]+$")
 DEB_PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+$")
 SECRET_ENV_NAMES = ("LLM_API_KEY",)
 
