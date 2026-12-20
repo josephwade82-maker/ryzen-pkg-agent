@@ -881,10 +881,10 @@ def debootstrap_package_file(packages_text: str) -> str | None:
     return None
 
 
-def debootstrap_package_info(packages_text: str) -> tuple[str, str] | None:
-    """Return (pool path, checksum) of the debootstrap .deb in a Packages file."""
+def package_info(packages_text: str, package: str) -> tuple[str, str] | None:
+    """Return (pool path, checksum) of package in a Packages file."""
     for fields in _packages_fields(packages_text):
-        if fields.get("Package") != "debootstrap":
+        if fields.get("Package") != package:
             continue
         filename = fields.get("Filename")
         if not filename:
@@ -894,6 +894,14 @@ def debootstrap_package_info(packages_text: str) -> tuple[str, str] | None:
             if re.fullmatch(r"[0-9a-f]{%d}" % length, digest):
                 return filename, digest
     return None
+
+
+def debootstrap_package_info(packages_text: str) -> tuple[str, str] | None:
+    """Return (pool path, checksum) of the debootstrap .deb in a Packages file."""
+    return package_info(packages_text, "debootstrap")
+
+
+UBUNTU_KEYRING_PATH = Path("/usr/share/keyrings/ubuntu-archive-keyring.gpg")
 
 
 class CleanChroot:
@@ -1092,16 +1100,9 @@ class CleanChroot:
         ptmx.touch()
         os.chmod(self.root / "tmp", 0o1777)
 
-    def _debootstrap_from_mirror(self, say=print) -> tuple[Path, Path]:
-        """Download and extract debootstrap for this Ubuntu release."""
-        extract = self.state_dir / "debootstrap-root"
-        script = extract / "usr" / "sbin" / "debootstrap"
-        db_dir = extract / "usr" / "share" / "debootstrap"
-        if script.is_file() and db_dir.is_dir():
-            return script, db_dir
-        say("      Downloading debootstrap from the mirror ...")
+    def _mirror_package_info(self, package: str) -> tuple[str, str]:
+        """Return (pool path, checksum) for a package from the mirror."""
         mirror = require_https_url(self.mirror)
-        package = None
         for dist in (self.series, self.series + "-updates"):
             url = f"{mirror}/dists/{dist}/main/binary-{self.arch}/Packages.gz"
             try:
@@ -1109,22 +1110,26 @@ class CleanChroot:
                     data = gzip.decompress(resp.read())
             except (urllib.error.URLError, OSError, gzip.BadGzipFile):
                 continue
-            package = debootstrap_package_info(data.decode("utf-8", "replace"))
-            if package:
-                break
-        if not package:
-            raise RuntimeError(
-                f"Could not find debootstrap with a SHA-256 checksum on {mirror} for {self.series}"
-            )
-        filename, expected = package
+            info = package_info(data.decode("utf-8", "replace"), package)
+            if info:
+                return info
+        raise RuntimeError(
+            f"Could not find {package} with a SHA-256 checksum on {mirror} for {self.series}"
+        )
+
+    def _download_mirror_package(self, package: str) -> Path:
+        """Download and verify a package from the mirror. Return its .deb path."""
+        filename, expected = self._mirror_package_info(package)
+        mirror = require_https_url(self.mirror)
         deb_url = f"{mirror}/{filename.lstrip('/')}"
-        deb = self.state_dir / "debootstrap.deb"
+        deb = self.state_dir / f"{package}.deb"
         self.state_dir.mkdir(parents=True, exist_ok=True)
         try:
             with https_urlopen(deb_url, timeout=120) as resp, open(deb, "wb") as fh:
                 shutil.copyfileobj(resp, fh)
         except (urllib.error.URLError, OSError) as exc:
-            raise RuntimeError(f"Could not download debootstrap from {deb_url}: {exc}") from exc
+            deb.unlink(missing_ok=True)
+            raise RuntimeError(f"Could not download {package} from {deb_url}: {exc}") from exc
         if len(expected) == 64:
             actual = sha256_file(deb)
             label = "SHA-256"
@@ -1134,9 +1139,20 @@ class CleanChroot:
         if actual != expected:
             deb.unlink(missing_ok=True)
             raise RuntimeError(
-                f"debootstrap {label} checksum mismatch for {deb_url}: "
+                f"{package} {label} checksum mismatch for {deb_url}: "
                 f"expected {expected}, got {actual}"
             )
+        return deb
+
+    def _debootstrap_from_mirror(self, say=print) -> tuple[Path, Path]:
+        """Download and extract debootstrap for this Ubuntu release."""
+        extract = self.state_dir / "debootstrap-root"
+        script = extract / "usr" / "sbin" / "debootstrap"
+        db_dir = extract / "usr" / "share" / "debootstrap"
+        if script.is_file() and db_dir.is_dir():
+            return script, db_dir
+        say("      Downloading debootstrap from the mirror ...")
+        deb = self._download_mirror_package("debootstrap")
         if extract.exists():
             shutil.rmtree(extract)
         rc, out, err = run(["dpkg-deb", "-x", str(deb), str(extract)])
@@ -1147,9 +1163,51 @@ class CleanChroot:
             raise RuntimeError("The debootstrap package has an unexpected layout")
         return script, db_dir
 
+    def _supply_ubuntu_keyring(self, say=print) -> Path:
+        """Extract the Ubuntu keyring package from the mirror."""
+        supplied = self.state_dir / "ubuntu-archive-keyring.gpg"
+        if supplied.is_file():
+            return supplied
+        say("      Downloading ubuntu-keyring from the mirror ...")
+        deb = self._download_mirror_package("ubuntu-keyring")
+        extract = self.state_dir / "ubuntu-keyring-root"
+        if extract.exists():
+            shutil.rmtree(extract)
+        rc, out, err = run(["dpkg-deb", "-x", str(deb), str(extract)])
+        deb.unlink(missing_ok=True)
+        source = extract / "usr" / "share" / "keyrings" / "ubuntu-archive-keyring.gpg"
+        if rc != 0:
+            shutil.rmtree(extract, ignore_errors=True)
+            raise RuntimeError("Could not extract ubuntu-keyring: " + tail(err or out, 600))
+        if not source.is_file():
+            shutil.rmtree(extract, ignore_errors=True)
+            raise RuntimeError("The ubuntu-keyring package has an unexpected layout")
+        shutil.copy2(source, supplied)
+        shutil.rmtree(extract, ignore_errors=True)
+        return supplied
+
+    def _debootstrap_gpg(self, say=print) -> Path:
+        """Check gpgv and return the Ubuntu keyring for Release verification."""
+        if not shutil.which("gpgv"):
+            raise RuntimeError(
+                "debootstrap needs gpgv to verify Ubuntu Release signatures, but gpgv was not found. "
+                "Install the gpgv package or use --sysroot/--sandbox host."
+            )
+        if UBUNTU_KEYRING_PATH.is_file():
+            return UBUNTU_KEYRING_PATH
+        try:
+            return self._supply_ubuntu_keyring(say)
+        except (RuntimeError, OSError) as exc:
+            raise RuntimeError(
+                "debootstrap needs the Ubuntu archive keyring for GPG verification, but "
+                f"{UBUNTU_KEYRING_PATH} is missing and could not be supplied: {exc}. "
+                "Install the ubuntu-keyring package or use --sysroot/--sandbox host."
+            ) from exc
+
     def _bootstrap_debootstrap(self, say=print) -> None:
         """Create the chroot root filesystem with debootstrap."""
         script, db_dir = self._debootstrap_from_mirror(say)
+        keyring = self._debootstrap_gpg(say)
         say(f"      Bootstrapping {self.series} with debootstrap ...")
         if self.root.exists():
             shutil.rmtree(self.root)
@@ -1158,7 +1216,8 @@ class CleanChroot:
         cmd = self._unshare() + [
             "env", "TAR_OPTIONS=--no-same-owner", f"DEBOOTSTRAP_DIR={db_dir}",
             str(script), "--foreign", "--variant=minbase",
-            f"--arch={self.arch}", self.series, str(self.root), mirror,
+            f"--arch={self.arch}", f"--keyring={keyring}", "--force-check-gpg",
+            self.series, str(self.root), mirror,
         ]
         rc, out, err = run(cmd)
         if rc != 0:

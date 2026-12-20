@@ -2311,6 +2311,8 @@ class ChrootDownloadVerificationTest(unittest.TestCase):
         script.parent.mkdir(parents=True)
         script.write_text("#!/bin/sh\n", encoding="utf-8")
         db_dir.mkdir(parents=True)
+        keyring = chroot.state_dir / "host-keyring.gpg"
+        keyring.write_bytes(b"keyring")
         calls = []
 
         def fake_run(cmd, **kwargs):
@@ -2321,12 +2323,105 @@ class ChrootDownloadVerificationTest(unittest.TestCase):
         with mock.patch.object(chroot, "_debootstrap_from_mirror", return_value=(script, db_dir)), \
              mock.patch.object(chroot, "_unshare", return_value=[]), \
              mock.patch.object(chroot, "_prepare_devices"), \
+             mock.patch.object(ryzen_pkg_agent, "UBUNTU_KEYRING_PATH", keyring), \
+             mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value="/usr/bin/gpgv"), \
              mock.patch("ryzen_pkg_agent.run", side_effect=fake_run), \
              mock.patch.object(chroot, "run", return_value=(0, "", "")):
             chroot._bootstrap_debootstrap(say=lambda *_: None)
         cmd = calls[0]
         self.assertNotIn("--no-check-gpg", cmd)
+        self.assertIn(f"--keyring={keyring}", cmd)
+        self.assertIn("--force-check-gpg", cmd)
         self.assertEqual(cmd[-1], "https://archive.ubuntu.com/ubuntu")
+
+    def test_debootstrap_fails_clearly_without_gpgv(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = self.make_chroot(tmp)
+        script = chroot.state_dir / "debootstrap-root" / "usr" / "sbin" / "debootstrap"
+        db_dir = chroot.state_dir / "debootstrap-root" / "usr" / "share" / "debootstrap"
+        script.parent.mkdir(parents=True)
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
+        db_dir.mkdir(parents=True)
+        chroot.use_preload = False
+        with mock.patch.object(chroot, "_debootstrap_from_mirror", return_value=(script, db_dir)), \
+             mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value=None), \
+             mock.patch("ryzen_pkg_agent.run") as run_mock:
+            with self.assertRaisesRegex(RuntimeError, "gpgv"):
+                chroot._bootstrap_debootstrap(say=lambda *_: None)
+        run_mock.assert_not_called()
+
+    def test_debootstrap_fails_clearly_when_keyring_is_missing(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = self.make_chroot(tmp)
+        script = chroot.state_dir / "debootstrap-root" / "usr" / "sbin" / "debootstrap"
+        db_dir = chroot.state_dir / "debootstrap-root" / "usr" / "share" / "debootstrap"
+        missing = chroot.state_dir / "missing-keyring.gpg"
+        packages = gzip.compress(b"Package: other\nFilename: pool/main/o/other.deb\n")
+        chroot.use_preload = False
+        with mock.patch.object(chroot, "_debootstrap_from_mirror", return_value=(script, db_dir)), \
+             mock.patch.object(ryzen_pkg_agent, "UBUNTU_KEYRING_PATH", missing), \
+             mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value="/usr/bin/gpgv"), \
+             mock.patch("ryzen_pkg_agent.https_urlopen", return_value=FakeUrlResponse(packages)), \
+             mock.patch("ryzen_pkg_agent.run") as run_mock:
+            with self.assertRaisesRegex(RuntimeError, "ubuntu-keyring"):
+                chroot._bootstrap_debootstrap(say=lambda *_: None)
+        run_mock.assert_not_called()
+
+    def test_debootstrap_supplies_keyring_when_host_keyring_is_missing(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = self.make_chroot(tmp)
+        script = chroot.state_dir / "debootstrap-root" / "usr" / "sbin" / "debootstrap"
+        db_dir = chroot.state_dir / "debootstrap-root" / "usr" / "share" / "debootstrap"
+        script.parent.mkdir(parents=True)
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
+        db_dir.mkdir(parents=True)
+        missing = chroot.state_dir / "missing-keyring.gpg"
+        keyring_data = b"fake keyring package"
+        digest = hashlib.sha256(keyring_data).hexdigest()
+        packages = gzip.compress((
+            "Package: ubuntu-keyring\nVersion: 2024\n"
+            "Filename: pool/main/u/ubuntu-keyring/ubuntu-keyring_2024_all.deb\n"
+            f"SHA256: {digest}\n"
+        ).encode())
+        urls = []
+
+        def fake_urlopen(url, timeout=None):
+            urls.append(url)
+            if url.endswith("/Packages.gz"):
+                return FakeUrlResponse(packages)
+            if url.endswith("/ubuntu-keyring_2024_all.deb"):
+                return FakeUrlResponse(keyring_data)
+            raise AssertionError(url)
+
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["dpkg-deb", "-x"]:
+                kdir = Path(cmd[3]) / "usr" / "share" / "keyrings"
+                kdir.mkdir(parents=True)
+                (kdir / "ubuntu-archive-keyring.gpg").write_bytes(b"supplied keyring")
+            return 0, "", ""
+
+        chroot.use_preload = False
+        with mock.patch.object(chroot, "_debootstrap_from_mirror", return_value=(script, db_dir)), \
+             mock.patch.object(chroot, "_unshare", return_value=[]), \
+             mock.patch.object(chroot, "_prepare_devices"), \
+             mock.patch.object(ryzen_pkg_agent, "UBUNTU_KEYRING_PATH", missing), \
+             mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value="/usr/bin/gpgv"), \
+             mock.patch("ryzen_pkg_agent.https_urlopen", side_effect=fake_urlopen), \
+             mock.patch("ryzen_pkg_agent.run", side_effect=fake_run), \
+             mock.patch.object(chroot, "run", return_value=(0, "", "")):
+            chroot._bootstrap_debootstrap(say=lambda *_: None)
+        supplied = chroot.state_dir / "ubuntu-archive-keyring.gpg"
+        self.assertEqual(supplied.read_bytes(), b"supplied keyring")
+        cmd = next(cmd for cmd in calls if str(script) in cmd)
+        self.assertIn(f"--keyring={supplied}", cmd)
+        self.assertIn("--force-check-gpg", cmd)
+        self.assertTrue(all(url.startswith("https://") for url in urls))
 
     def test_chroot_apt_sources_use_https(self):
         tmp = tempfile.TemporaryDirectory()
