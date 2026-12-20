@@ -2335,6 +2335,32 @@ class ChrootDownloadVerificationTest(unittest.TestCase):
         self.assertTrue(script.is_file())
         self.assertTrue(db_dir.is_dir())
 
+    def test_debootstrap_rejects_tampered_sha512_only_package(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = self.make_chroot(tmp)
+        deb_data = b"tampered debootstrap package"
+        packages = (
+            "Package: debootstrap\nVersion: 1.0.144ubuntu1\n"
+            "Filename: pool/main/d/debootstrap/debootstrap_1.0.144ubuntu1_all.deb\n"
+            f"SHA512: {'0' * 128}\n"
+        ).encode()
+        packages_gz = gzip.compress(packages)
+
+        def fake_urlopen(url, timeout=None):
+            if url.endswith("/Packages.gz"):
+                return FakeUrlResponse(packages_gz)
+            if url.endswith("/debootstrap_1.0.144ubuntu1_all.deb"):
+                return FakeUrlResponse(deb_data)
+            raise AssertionError(url)
+
+        with mock.patch("ryzen_pkg_agent.https_urlopen", side_effect=fake_urlopen), \
+             mock.patch.object(ryzen_pkg_agent, "run") as run_mock:
+            with self.assertRaisesRegex(RuntimeError, "SHA-512 checksum mismatch"):
+                chroot._debootstrap_from_mirror(say=lambda *_: None)
+        run_mock.assert_not_called()
+        self.assertFalse((chroot.state_dir / "debootstrap.deb").exists())
+
     def test_debootstrap_command_uses_https_without_skipping_gpg(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
