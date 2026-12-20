@@ -21,6 +21,7 @@ import http.client
 import io
 import ipaddress
 import json
+import os
 import re
 import socket
 import subprocess
@@ -207,7 +208,7 @@ def load_tracker(cache_dir: Path, max_age: float = 6 * 3600) -> dict:
         except (UnicodeDecodeError, ValueError):
             tracker = None
         if isinstance(tracker, dict):
-            tmp = path.with_name(path.name + ".tmp")
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
             try:
                 tmp.write_bytes(data)
                 tmp.replace(path)
