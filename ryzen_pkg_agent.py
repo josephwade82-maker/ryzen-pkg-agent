@@ -442,11 +442,13 @@ def redacting_output(extra_values=None):
 
 
 def run(cmd, cwd=None, env=None, stdin_file=None, stdin_text=None):
-    """Run a command without a shell. Return (returncode, stdout, stderr)."""
+    """Run a host command without a shell. Return (returncode, stdout, stderr)."""
     args = [str(c) for c in cmd]
     data = stdin_text
     if stdin_file:
         data = Path(stdin_file).read_text(encoding="utf-8", errors="replace")
+    if env is None:
+        env = clean_host_env()
     try:
         proc = subprocess.run(
             args, cwd=str(cwd) if cwd else None, env=env, input=data, text=True, capture_output=True

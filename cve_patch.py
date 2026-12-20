@@ -172,8 +172,18 @@ def http_get(url: str, timeout: int = 60, limit: int | None = None, check=None) 
         return None
 
 
+def _host_env() -> dict[str, str]:
+    """Return a host environment without the LLM API key."""
+    env = os.environ.copy()
+    env.pop("LLM_API_KEY", None)
+    return env
+
+
 def dpkg_compare(a: str, op: str, b: str) -> bool:
-    proc = subprocess.run(["dpkg", "--compare-versions", a, op, b], capture_output=True, text=True)
+    proc = subprocess.run(
+        ["dpkg", "--compare-versions", a, op, b],
+        capture_output=True, text=True, env=_host_env(),
+    )
     return proc.returncode == 0
 
 
@@ -555,7 +565,9 @@ def valid_diff(diff: str, pkg_dir: Path | None = None) -> str | None:
 def _run_patch(cmd: list[str], pkg_dir: Path, text: str, runner):
     if runner is not None:
         return runner(cmd, text)
-    proc = subprocess.run(cmd, cwd=str(pkg_dir), input=text, text=True, capture_output=True)
+    proc = subprocess.run(
+        cmd, cwd=str(pkg_dir), input=text, text=True, capture_output=True, env=_host_env()
+    )
     return proc.returncode, proc.stdout, proc.stderr
 
 

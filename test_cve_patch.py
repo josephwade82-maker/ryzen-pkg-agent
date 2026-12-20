@@ -88,6 +88,12 @@ class TrackerCacheTest(unittest.TestCase):
                     cve_patch.load_tracker(cache_dir)
             self.assertFalse((cache_dir / cve_patch.CACHE_NAME).exists())
 
+    def test_host_env_strips_api_key(self):
+        with mock.patch.dict(os.environ, {"LLM_API_KEY": "secret", "KEEP": "yes"}):
+            env = cve_patch._host_env()
+        self.assertNotIn("LLM_API_KEY", env)
+        self.assertEqual(env["KEEP"], "yes")
+
 
 class OpenCvesReleaseTest(unittest.TestCase):
     TRACKER = {

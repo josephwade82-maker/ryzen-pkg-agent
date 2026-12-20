@@ -761,6 +761,16 @@ class SecretRedactionTest(unittest.TestCase):
         self.assertNotIn(self.SECRET, str(ctx.exception))
         self.assertIn("[REDACTED]", str(ctx.exception))
 
+    def test_host_commands_strip_api_key_by_default(self):
+        proc = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.dict(os.environ, {"LLM_API_KEY": self.SECRET, "HOST_KEEP_VAR": "yes"}), \
+             mock.patch.object(ryzen_pkg_agent.subprocess, "run", return_value=proc) as sub_mock:
+            rc, _, _ = ryzen_pkg_agent.run(["true"])
+        self.assertEqual(rc, 0)
+        env = sub_mock.call_args.kwargs["env"]
+        self.assertNotIn("LLM_API_KEY", env)
+        self.assertEqual(env["HOST_KEEP_VAR"], "yes")
+
     def test_subprocess_output_and_reports_redact_secret(self):
         proc = mock.Mock(returncode=0, stdout=f"stdout {self.SECRET}",
                          stderr=f"stderr {self.SECRET}")
