@@ -1010,12 +1010,38 @@ class StageCacheTest(unittest.TestCase):
         for path in temp_dirs:
             path.mkdir(parents=True)
             (path / "partial").write_text("partial", encoding="utf-8")
-        removed = self.agent.prune_cache(current_key=keep_dir.name)
+        with mock.patch.object(ryzen_pkg_agent, "pid_is_running", return_value=False):
+            removed = self.agent.prune_cache(current_key=keep_dir.name)
         self.assertEqual(set(removed), set(temp_dirs))
         for path in temp_dirs:
             self.assertFalse(path.exists())
         self.assertTrue(key_dir.is_dir())
         self.assertTrue((keep_dir / "build").is_dir())
+
+    def test_cache_prune_skips_temp_dirs_of_running_processes(self):
+        root = self.agent.cache_root()
+        key_dir = root / ("a" * 64)
+        pid = os.getpid()
+        active = [
+            key_dir / f".build-tmp-{pid}",
+            key_dir / "tests" / f".{'c' * 64}.tmp-{pid}",
+            key_dir / "benchmark" / f".{'d' * 64}.tmp-{pid}",
+        ]
+        stale = key_dir / ".build-tmp-999999999"
+        for path in active + [stale]:
+            path.mkdir(parents=True)
+            (path / "partial").write_text("partial", encoding="utf-8")
+
+        def fake_kill(target_pid, _signal):
+            if target_pid != pid:
+                raise ProcessLookupError
+
+        with mock.patch.object(ryzen_pkg_agent.os, "kill", side_effect=fake_kill):
+            removed = self.agent.prune_temp_cache_dirs()
+        self.assertEqual(removed, [stale])
+        for path in active:
+            self.assertTrue(path.is_dir())
+        self.assertFalse(stale.exists())
 
     def test_cache_prune_keeps_hidden_source_dirs(self):
         root = self.agent.cache_root()
@@ -1031,7 +1057,8 @@ class StageCacheTest(unittest.TestCase):
         unknown_hidden.mkdir(parents=True)
         temp = key_dir / ".build-tmp-1"
         temp.mkdir()
-        removed = self.agent.prune_temp_cache_dirs()
+        with mock.patch.object(ryzen_pkg_agent, "pid_is_running", return_value=False):
+            removed = self.agent.prune_temp_cache_dirs()
         self.assertEqual(removed, [temp])
         for path in hidden_dirs + [unknown_hidden]:
             self.assertTrue(path.is_dir())

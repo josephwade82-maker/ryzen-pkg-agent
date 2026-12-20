@@ -280,7 +280,22 @@ REDACTED = "[REDACTED]"
 CACHE_SCHEMA = 1
 DEFAULT_CACHE_KEEP = 3
 BUILD_LOG_NAME_RE = re.compile(r"^build-[1-9]\d*\.log$")
-TEMP_CACHE_DIR_RE = re.compile(r"^\.(?:build-tmp-\d+|[0-9a-f]{64}\.tmp-\d+)$")
+TEMP_CACHE_DIR_RE = re.compile(r"^\.(?:build-tmp-|[0-9a-f]{64}\.tmp-)(\d+)$")
+
+
+def pid_is_running(pid: int) -> bool:
+    """Return True when a process with this PID exists."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
 
 
 def source_tree_hash(root: Path) -> str:
@@ -1786,7 +1801,8 @@ class DebianOptimizerAgent:
                 except OSError:
                     continue
                 for path in entries:
-                    if not TEMP_CACHE_DIR_RE.fullmatch(path.name):
+                    match = TEMP_CACHE_DIR_RE.fullmatch(path.name)
+                    if not match or pid_is_running(int(match.group(1))):
                         continue
                     try:
                         if path.is_symlink() or path.is_file():
