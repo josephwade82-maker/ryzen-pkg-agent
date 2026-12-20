@@ -576,10 +576,17 @@ def host_release() -> str:
     return os_release_field("PRETTY_NAME") or "unknown"
 
 
+def apt_mirrors(mirror: str) -> tuple[str, str]:
+    """Return HTTPS (mirror, security mirror) URLs for APT sources."""
+    mirror = require_https_url(mirror.rstrip("/"))
+    host = (urllib.parse.urlsplit(mirror).hostname or "").lower()
+    security = "https://security.ubuntu.com/ubuntu" if host == "archive.ubuntu.com" else mirror
+    return mirror, security
+
+
 def temporary_apt_source_list(series: str, mirror: str) -> str:
     """Return deb-src lines for a temporary APT source list."""
-    mirror = require_https_url(mirror.rstrip("/"))
-    security = "https://security.ubuntu.com/ubuntu" if "archive.ubuntu.com" in mirror else mirror
+    mirror, security = apt_mirrors(mirror)
     lines = []
     for base, dist in ((mirror, series), (mirror, series + "-updates"),
                        (security, series + "-security")):
@@ -875,14 +882,6 @@ def _packages_fields(packages_text: str):
             yield fields
 
 
-def debootstrap_package_file(packages_text: str) -> str | None:
-    """Return the pool path of the debootstrap .deb in a Packages file."""
-    for fields in _packages_fields(packages_text):
-        if fields.get("Package") == "debootstrap" and fields.get("Filename"):
-            return fields["Filename"]
-    return None
-
-
 def package_info(packages_text: str, package: str) -> tuple[str, str] | None:
     """Return (pool path, checksum) of package in a Packages file."""
     for fields in _packages_fields(packages_text):
@@ -1048,8 +1047,7 @@ class CleanChroot:
     def _write_config(self) -> None:
         apt_dir = self.root / "etc" / "apt"
         (apt_dir / "sources.list.d" / "ubuntu.sources").unlink(missing_ok=True)
-        mirror = require_https_url(self.mirror)
-        security = "https://security.ubuntu.com/ubuntu" if "archive.ubuntu.com" in mirror else mirror
+        mirror, security = apt_mirrors(self.mirror)
         lines = []
         for kind in ("deb", "deb-src"):
             for base, dist in ((mirror, self.series), (mirror, self.series + "-updates"),
@@ -1116,7 +1114,7 @@ class CleanChroot:
             if info:
                 return info
         raise RuntimeError(
-            f"Could not find {package} with a SHA-256 checksum on {mirror} for {self.series}"
+            f"Could not find {package} with a SHA-256 or SHA-512 checksum on {mirror} for {self.series}"
         )
 
     def _download_mirror_package(self, package: str) -> Path:
@@ -1146,23 +1144,47 @@ class CleanChroot:
             )
         return deb
 
+    def _extract_mirror_package(self, package: str, extract: Path) -> None:
+        """Download, verify and atomically extract a mirror package into extract."""
+        deb = self._download_mirror_package(package)
+        tmp = extract.with_name(f".{extract.name}.{os.getpid()}.tmp")
+        if tmp.is_symlink() or tmp.is_file():
+            tmp.unlink()
+        elif tmp.exists():
+            shutil.rmtree(tmp)
+        try:
+            try:
+                rc, out, err = run(["dpkg-deb", "-x", str(deb), str(tmp)])
+            finally:
+                deb.unlink(missing_ok=True)
+            if rc != 0:
+                raise RuntimeError(f"Could not extract {package}: " + tail(err or out, 600))
+            if extract.is_symlink() or extract.is_file():
+                extract.unlink()
+            elif extract.exists():
+                shutil.rmtree(extract)
+            tmp.replace(extract)
+        except BaseException:
+            if tmp.is_symlink() or tmp.is_file():
+                tmp.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(tmp, ignore_errors=True)
+            raise
+
     def _debootstrap_from_mirror(self, say=print) -> tuple[Path, Path]:
         """Download and extract debootstrap for this Ubuntu release."""
         extract = self.state_dir / "debootstrap-root"
         script = extract / "usr" / "sbin" / "debootstrap"
         db_dir = extract / "usr" / "share" / "debootstrap"
-        if script.is_file() and db_dir.is_dir():
+        complete = extract / ".ryzen-complete"
+        if script.is_file() and db_dir.is_dir() and complete.is_file():
             return script, db_dir
         say("      Downloading debootstrap from the mirror ...")
-        deb = self._download_mirror_package("debootstrap")
-        if extract.exists():
-            shutil.rmtree(extract)
-        rc, out, err = run(["dpkg-deb", "-x", str(deb), str(extract)])
-        deb.unlink(missing_ok=True)
-        if rc != 0:
-            raise RuntimeError("Could not extract debootstrap: " + tail(err or out, 600))
+        self._extract_mirror_package("debootstrap", extract)
         if not script.is_file() or not db_dir.is_dir():
+            shutil.rmtree(extract, ignore_errors=True)
             raise RuntimeError("The debootstrap package has an unexpected layout")
+        complete.write_text("ok\n", encoding="utf-8")
         return script, db_dir
 
     def _supply_ubuntu_keyring(self, say=print) -> Path:
@@ -1171,21 +1193,25 @@ class CleanChroot:
         if supplied.is_file():
             return supplied
         say("      Downloading ubuntu-keyring from the mirror ...")
-        deb = self._download_mirror_package("ubuntu-keyring")
         extract = self.state_dir / "ubuntu-keyring-root"
-        if extract.exists():
-            shutil.rmtree(extract)
-        rc, out, err = run(["dpkg-deb", "-x", str(deb), str(extract)])
-        deb.unlink(missing_ok=True)
+        self._extract_mirror_package("ubuntu-keyring", extract)
         source = extract / "usr" / "share" / "keyrings" / "ubuntu-archive-keyring.gpg"
-        if rc != 0:
-            shutil.rmtree(extract, ignore_errors=True)
-            raise RuntimeError("Could not extract ubuntu-keyring: " + tail(err or out, 600))
         if not source.is_file():
             shutil.rmtree(extract, ignore_errors=True)
             raise RuntimeError("The ubuntu-keyring package has an unexpected layout")
-        shutil.copy2(source, supplied)
-        shutil.rmtree(extract, ignore_errors=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{supplied.name}.", suffix=".tmp", dir=self.state_dir
+        )
+        os.close(fd)
+        tmp = Path(tmp_name)
+        try:
+            shutil.copy2(source, tmp)
+            tmp.replace(supplied)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            raise
+        finally:
+            shutil.rmtree(extract, ignore_errors=True)
         return supplied
 
     def _debootstrap_gpg(self, say=print) -> Path:

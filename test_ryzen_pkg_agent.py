@@ -25,7 +25,7 @@ import ryzen_pkg_agent
 import verify_provenance
 from ryzen_pkg_agent import (
     ChrootLock, CleanChroot, DebianOptimizerAgent, benchmark_pin_command, compare_samples,
-    debootstrap_package_file, launchpad_api_url_allowed, launchpad_binary_digests,
+    launchpad_api_url_allowed, launchpad_binary_digests,
     launchpad_deb_url_allowed, median_confidence_range,
     parse_apt_changes, parse_args, parse_dep_specs, parse_hyperfine_samples, sanitize_flags,
     temporary_apt_source_list,
@@ -95,6 +95,11 @@ class TemporaryAptSourceListTest(unittest.TestCase):
         text = temporary_apt_source_list("resolute", "http://mirror.example/ubuntu")
         self.assertNotIn("archive.ubuntu.com", text)
         self.assertIn("deb-src https://mirror.example/ubuntu resolute-security", text)
+
+    def test_security_host_checks_the_mirror_hostname_only(self):
+        text = temporary_apt_source_list("noble", "https://mirror.example/archive.ubuntu.com")
+        self.assertNotIn("security.ubuntu.com", text)
+        self.assertIn("deb-src https://mirror.example/archive.ubuntu.com noble-security", text)
 
 
 class FetchSourceTest(unittest.TestCase):
@@ -2092,18 +2097,6 @@ class ChrootJournalTest(unittest.TestCase):
 
 
 class DebootstrapFallbackTest(unittest.TestCase):
-    def test_finds_debootstrap_in_packages_file(self):
-        text = (
-            "Package: other\nFilename: pool/main/o/other.deb\n\n"
-            "Package: debootstrap\nVersion: 1.0.140\n"
-            "Filename: pool/main/d/debootstrap/debootstrap_1.0.140_all.deb\n"
-        )
-        self.assertEqual(
-            debootstrap_package_file(text),
-            "pool/main/d/debootstrap/debootstrap_1.0.140_all.deb",
-        )
-        self.assertIsNone(debootstrap_package_file("Package: other\nFilename: x\n"))
-
     def test_base_image_url_picks_newest_point_release(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -2237,6 +2230,36 @@ class ChrootDownloadVerificationTest(unittest.TestCase):
         self.assertTrue(all(url.startswith("https://") for url in urls))
         self.assertTrue(script.is_file())
         self.assertTrue(db_dir.is_dir())
+
+    def test_debootstrap_extract_failure_cleans_partial_extract(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = self.make_chroot(tmp)
+        deb_data = b"fake debootstrap package"
+        digest = hashlib.sha256(deb_data).hexdigest()
+        packages_gz, _ = self._debootstrap_fixture(chroot, deb_data, digest)
+
+        def fake_urlopen(url, timeout=None):
+            if url.endswith("/Packages.gz"):
+                return FakeUrlResponse(packages_gz)
+            if url.endswith("/debootstrap_1.0.140_all.deb"):
+                return FakeUrlResponse(deb_data)
+            raise AssertionError(url)
+
+        def fake_run(cmd, **kwargs):
+            target = Path(cmd[3])
+            (target / "usr" / "sbin").mkdir(parents=True)
+            (target / "usr" / "sbin" / "debootstrap").write_text("#!/bin/sh\n")
+            (target / "usr" / "share" / "debootstrap").mkdir(parents=True)
+            return 1, "", "extract failed"
+
+        with mock.patch("ryzen_pkg_agent.https_urlopen", side_effect=fake_urlopen), \
+             mock.patch.object(ryzen_pkg_agent, "run", side_effect=fake_run):
+            with self.assertRaisesRegex(RuntimeError, "Could not extract debootstrap"):
+                chroot._debootstrap_from_mirror(say=lambda *_: None)
+        self.assertFalse((chroot.state_dir / "debootstrap-root").exists())
+        self.assertEqual(list(chroot.state_dir.glob(".debootstrap-root.*.tmp")), [])
+        self.assertFalse((chroot.state_dir / "debootstrap.deb").exists())
 
     def test_debootstrap_rejects_checksum_mismatch(self):
         tmp = tempfile.TemporaryDirectory()
