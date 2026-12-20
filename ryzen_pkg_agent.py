@@ -47,6 +47,7 @@ import platform
 import re
 import shlex
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -819,7 +820,12 @@ class ChrootLock:
     def hold(self):
         if self.depth == 0:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o644)
+            fd = os.open(
+                self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644
+            )
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                raise RuntimeError(f"The chroot lock path is not a regular file: {self.path}")
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:

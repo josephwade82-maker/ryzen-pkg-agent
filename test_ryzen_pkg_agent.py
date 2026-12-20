@@ -1864,6 +1864,17 @@ class ChrootJournalTest(unittest.TestCase):
                 with first.hold():
                     pass
 
+    def test_sysroot_lock_refuses_symlink(self):
+        target = self.root / "target.txt"
+        target.write_text("keep", encoding="utf-8")
+        lock_path = self.root.parent / f".{self.root.name}.lock"
+        lock_path.unlink(missing_ok=True)
+        lock_path.symlink_to(target)
+        with self.assertRaises(OSError):
+            with ChrootLock(self.root).hold():
+                pass
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+
     def test_update_merges_and_keeps_first_version(self):
         self.agent.update_chroot_journal(["help2man"], {"libc6": "2.39-0ubuntu8"})
         self.agent.update_chroot_journal(["texinfo", "help2man"], {"libc6": "2.40-1", "gcc": "15"})
