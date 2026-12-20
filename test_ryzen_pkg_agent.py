@@ -2810,6 +2810,27 @@ class VerifyProvenanceTest(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertIn("is not listed in the manifest", err)
 
+    def test_malformed_manifest_sections_fail_cleanly(self):
+        cases = (
+            ({"cve_patches": ["CVE-2026-1"]}, "cve_patches"),
+            ({"cve_patches": {"applied": "CVE-2026-1"}}, "cve_patches.applied"),
+            ({"cve_patches": {"official": "bad"}}, "cve_patches.official"),
+            ({"cve_patches": {"official": [{"cve": "CVE-2026-1", "patches": "a.patch"}]}},
+             "patches"),
+            ({"build_flags": ["-O3"]}, "build_flags"),
+        )
+        for overrides, expected in cases:
+            with self.subTest(expected=expected):
+                manifest = json.loads(json.dumps(self.manifest))
+                manifest.update(overrides)
+                self.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                rc, out, err = self.run_main([str(self.deb)])
+                self.assertEqual(rc, 1)
+                self.assertEqual(out, "")
+                self.assertIn("FAIL:", err)
+                self.assertIn(expected, err)
+                self.assertNotIn("Traceback", err)
+
 
 if __name__ == "__main__":
     unittest.main()

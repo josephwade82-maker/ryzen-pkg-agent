@@ -66,6 +66,26 @@ def compare_artifact(deb: Path, artifact: dict, metadata: dict[str, str]) -> tup
     return problems, actual_sha
 
 
+def manifest_section(manifest: dict, key: str) -> dict:
+    """Return a manifest object value, or raise ValueError for a bad type."""
+    value = manifest.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"manifest {key} is not a JSON object")
+    return value
+
+
+def manifest_items(section: dict, key: str, label: str) -> list:
+    """Return a manifest list value, or raise ValueError for a bad type."""
+    value = section.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"manifest {label} is not a list")
+    return value
+
+
 def format_review(deb: Path, manifest: dict, metadata: dict[str, str],
                   actual_sha: str) -> list[str]:
     lines = [
@@ -77,21 +97,21 @@ def format_review(deb: Path, manifest: dict, metadata: dict[str, str],
         f"  source version: {manifest.get('source_version')}",
         f"  target arch: {manifest.get('arch')}",
     ]
-    cves = manifest.get("cve_patches") or {}
-    applied = cves.get("applied") or []
+    cves = manifest_section(manifest, "cve_patches")
+    applied = manifest_items(cves, "applied", "cve_patches.applied")
     lines.append("Applied CVE patches: " +
                  (", ".join(str(name) for name in applied) if applied else "none"))
-    for item in cves.get("official") or []:
+    for item in manifest_items(cves, "official", "cve_patches.official"):
         if not isinstance(item, dict):
             continue
-        patches = item.get("patches") or []
+        patches = manifest_items(item, "patches", "cve_patches.official patches")
         extra = f", patches: {', '.join(str(p) for p in patches)}" if patches else ""
         lines.append(f"  {item.get('cve')}: source {item.get('source')}{extra}")
-    for item in cves.get("local") or []:
+    for item in manifest_items(cves, "local", "cve_patches.local"):
         if isinstance(item, dict):
             lines.append(f"  {item.get('name')}: {item.get('message')}")
 
-    flags = manifest.get("build_flags") or {}
+    flags = manifest_section(manifest, "build_flags")
     lines.append("Build flags:")
     for key in ("arch", "cflags", "cxxflags", "fflags", "ldflags", "rustflags", "linker",
                 "builder", "deb_build_options", "pgo_build", "pgo_workload"):
