@@ -256,22 +256,23 @@ def tail(text: str, size: int = 4000) -> str:
     return text if len(text) <= size else "...\n" + text[-size:]
 
 
-def sha256_file(path: Path) -> str:
-    """Return the SHA-256 checksum of a file."""
-    digest = hashlib.sha256()
+def file_digest(path: Path, algorithm: str) -> str:
+    """Return a hex file checksum for the named hashlib algorithm."""
+    digest = hashlib.new(algorithm)
     with Path(path).open("rb") as fh:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    """Return the SHA-256 checksum of a file."""
+    return file_digest(path, "sha256")
 
 
 def sha512_file(path: Path) -> str:
     """Return the SHA-512 checksum of a file."""
-    digest = hashlib.sha512()
-    with Path(path).open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return file_digest(path, "sha512")
 
 
 REDACTED = "[REDACTED]"
@@ -328,6 +329,19 @@ def require_https_url(url: str) -> str:
     if parts.scheme != "https" or not parts.netloc:
         raise RuntimeError(f"Refusing to download from a non-HTTPS URL: {url}")
     return url
+
+
+class _HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme.lower() != "https":
+            raise urllib.error.URLError("blocked redirect to a non-HTTPS URL")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def https_urlopen(url: str, timeout: float = 60):
+    """Open an HTTPS URL and block redirects that leave HTTPS."""
+    opener = urllib.request.build_opener(_HTTPSOnlyRedirectHandler)
+    return opener.open(require_https_url(url), timeout=timeout)
 
 
 def checksum_from_sums(text: str, filename: str) -> str | None:
@@ -561,9 +575,8 @@ def host_release() -> str:
 
 def temporary_apt_source_list(series: str, mirror: str) -> str:
     """Return deb-src lines for a temporary APT source list."""
-    mirror = mirror.rstrip("/")
-    scheme = urllib.parse.urlsplit(mirror).scheme or "http"
-    security = f"{scheme}://security.ubuntu.com/ubuntu" if "archive.ubuntu.com" in mirror else mirror
+    mirror = require_https_url(mirror.rstrip("/"))
+    security = "https://security.ubuntu.com/ubuntu" if "archive.ubuntu.com" in mirror else mirror
     lines = []
     for base, dist in ((mirror, series), (mirror, series + "-updates"),
                        (security, series + "-security")):
@@ -978,7 +991,7 @@ class CleanChroot:
             )
         base = f"https://cdimage.ubuntu.com/ubuntu-base/releases/{self.series}/release/"
         try:
-            with urllib.request.urlopen(base, timeout=60) as resp:
+            with https_urlopen(base, timeout=60) as resp:
                 html = resp.read().decode("utf-8", "replace")
         except (urllib.error.URLError, OSError) as exc:
             raise RuntimeError(
@@ -1004,7 +1017,7 @@ class CleanChroot:
         """Fetch SHA256SUMS over HTTPS and return the checksum for this image."""
         sums_url = require_https_url(url.rsplit("/", 1)[0] + "/SHA256SUMS")
         try:
-            with urllib.request.urlopen(sums_url, timeout=60) as resp:
+            with https_urlopen(sums_url, timeout=60) as resp:
                 text = resp.read().decode("utf-8", "replace")
         except (urllib.error.URLError, OSError) as exc:
             raise RuntimeError(
@@ -1086,7 +1099,7 @@ class CleanChroot:
         for dist in (self.series, self.series + "-updates"):
             url = f"{mirror}/dists/{dist}/main/binary-{self.arch}/Packages.gz"
             try:
-                with urllib.request.urlopen(url, timeout=60) as resp:
+                with https_urlopen(url, timeout=60) as resp:
                     data = gzip.decompress(resp.read())
             except (urllib.error.URLError, OSError, gzip.BadGzipFile):
                 continue
@@ -1102,7 +1115,7 @@ class CleanChroot:
         deb = self.state_dir / "debootstrap.deb"
         self.state_dir.mkdir(parents=True, exist_ok=True)
         try:
-            with urllib.request.urlopen(deb_url, timeout=120) as resp, open(deb, "wb") as fh:
+            with https_urlopen(deb_url, timeout=120) as resp, open(deb, "wb") as fh:
                 shutil.copyfileobj(resp, fh)
         except (urllib.error.URLError, OSError) as exc:
             raise RuntimeError(f"Could not download debootstrap from {deb_url}: {exc}") from exc
@@ -1198,7 +1211,7 @@ class CleanChroot:
         self.root.parent.mkdir(parents=True, exist_ok=True)
         tarball = self.root.parent / f".ubuntu-base-{self.series}-{self.arch}.tar.gz"
         try:
-            with urllib.request.urlopen(url, timeout=180) as resp, open(tarball, "wb") as fh:
+            with https_urlopen(url, timeout=180) as resp, open(tarball, "wb") as fh:
                 shutil.copyfileobj(resp, fh)
         except (urllib.error.URLError, OSError) as exc:
             raise RuntimeError(f"Could not download the Ubuntu base image: {exc}") from exc

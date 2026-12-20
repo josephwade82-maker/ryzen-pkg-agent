@@ -86,15 +86,15 @@ class TemporaryAptSourceListTest(unittest.TestCase):
     def test_archive_mirror_uses_security_host(self):
         text = temporary_apt_source_list("noble", "http://archive.ubuntu.com/ubuntu/")
         self.assertEqual(text.splitlines(), [
-            "deb-src http://archive.ubuntu.com/ubuntu noble main universe restricted multiverse",
-            "deb-src http://archive.ubuntu.com/ubuntu noble-updates main universe restricted multiverse",
-            "deb-src http://security.ubuntu.com/ubuntu noble-security main universe restricted multiverse",
+            "deb-src https://archive.ubuntu.com/ubuntu noble main universe restricted multiverse",
+            "deb-src https://archive.ubuntu.com/ubuntu noble-updates main universe restricted multiverse",
+            "deb-src https://security.ubuntu.com/ubuntu noble-security main universe restricted multiverse",
         ])
 
     def test_custom_mirror_is_used_for_all_suites(self):
         text = temporary_apt_source_list("resolute", "http://mirror.example/ubuntu")
         self.assertNotIn("archive.ubuntu.com", text)
-        self.assertIn("deb-src http://mirror.example/ubuntu resolute-security", text)
+        self.assertIn("deb-src https://mirror.example/ubuntu resolute-security", text)
 
 
 class FetchSourceTest(unittest.TestCase):
@@ -2096,7 +2096,7 @@ class DebootstrapFallbackTest(unittest.TestCase):
         )
         resp = mock.MagicMock()
         resp.__enter__.return_value.read.return_value = html.encode()
-        with mock.patch("ryzen_pkg_agent.urllib.request.urlopen", return_value=resp):
+        with mock.patch("ryzen_pkg_agent.https_urlopen", return_value=resp):
             url = chroot._base_image_url()
         self.assertTrue(url.endswith("/ubuntu-base-26.04.1-base-amd64.tar.gz"))
 
@@ -2144,7 +2144,7 @@ class ChrootDownloadVerificationTest(unittest.TestCase):
                 return FakeUrlResponse(data)
             raise AssertionError(url)
 
-        with mock.patch("ryzen_pkg_agent.urllib.request.urlopen", side_effect=fake_urlopen), \
+        with mock.patch("ryzen_pkg_agent.https_urlopen", side_effect=fake_urlopen), \
              mock.patch.object(ryzen_pkg_agent, "run", return_value=(0, "", "")), \
              mock.patch.object(chroot, "_finish_bootstrap") as finish:
             self.assertTrue(chroot.bootstrap(say=lambda *_: None))
@@ -2169,7 +2169,7 @@ class ChrootDownloadVerificationTest(unittest.TestCase):
                 return FakeUrlResponse(b"tampered tarball")
             raise AssertionError(url)
 
-        with mock.patch("ryzen_pkg_agent.urllib.request.urlopen", side_effect=fake_urlopen), \
+        with mock.patch("ryzen_pkg_agent.https_urlopen", side_effect=fake_urlopen), \
              mock.patch.object(ryzen_pkg_agent, "run") as run_mock, \
              mock.patch.object(chroot, "_finish_bootstrap") as finish:
             with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
@@ -2210,7 +2210,7 @@ class ChrootDownloadVerificationTest(unittest.TestCase):
             (extract / "usr" / "share" / "debootstrap").mkdir(parents=True)
             return 0, "", ""
 
-        with mock.patch("ryzen_pkg_agent.urllib.request.urlopen", side_effect=fake_urlopen), \
+        with mock.patch("ryzen_pkg_agent.https_urlopen", side_effect=fake_urlopen), \
              mock.patch.object(ryzen_pkg_agent, "run", side_effect=fake_run):
             script, db_dir = chroot._debootstrap_from_mirror(say=lambda *_: None)
         self.assertTrue(all(url.startswith("https://") for url in urls))
@@ -2231,7 +2231,7 @@ class ChrootDownloadVerificationTest(unittest.TestCase):
                 return FakeUrlResponse(deb_data)
             raise AssertionError(url)
 
-        with mock.patch("ryzen_pkg_agent.urllib.request.urlopen", side_effect=fake_urlopen), \
+        with mock.patch("ryzen_pkg_agent.https_urlopen", side_effect=fake_urlopen), \
              mock.patch.object(ryzen_pkg_agent, "run") as run_mock:
             with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
                 chroot._debootstrap_from_mirror(say=lambda *_: None)
@@ -2285,7 +2285,7 @@ class ChrootDownloadVerificationTest(unittest.TestCase):
             (extract / "usr" / "share" / "debootstrap").mkdir(parents=True)
             return 0, "", ""
 
-        with mock.patch("ryzen_pkg_agent.urllib.request.urlopen", side_effect=fake_urlopen), \
+        with mock.patch("ryzen_pkg_agent.https_urlopen", side_effect=fake_urlopen), \
              mock.patch("ryzen_pkg_agent.run", side_effect=fake_run):
             script, db_dir = chroot._debootstrap_from_mirror(say=lambda *_: None)
         self.assertTrue(script.is_file())
@@ -2332,6 +2332,20 @@ class ChrootDownloadVerificationTest(unittest.TestCase):
             "deb-src https://security.ubuntu.com/ubuntu resolute-security main universe restricted multiverse",
             text,
         )
+
+    def test_chroot_download_blocks_https_to_http_redirect(self):
+        handler = ryzen_pkg_agent._HTTPSOnlyRedirectHandler()
+        req = ryzen_pkg_agent.urllib.request.Request("https://archive.ubuntu.com/ubuntu/")
+        with self.assertRaises(ryzen_pkg_agent.urllib.error.URLError):
+            handler.redirect_request(
+                req, None, 302, "Found", {},
+                "http://archive.ubuntu.com/ubuntu/",
+            )
+        moved = handler.redirect_request(
+            req, None, 302, "Found", {},
+            "https://archive.ubuntu.com/ubuntu/dists/",
+        )
+        self.assertEqual(moved.full_url, "https://archive.ubuntu.com/ubuntu/dists/")
 
     def test_checksum_from_sums_parses_star_and_dot_slash(self):
         digest = "a" * 64
