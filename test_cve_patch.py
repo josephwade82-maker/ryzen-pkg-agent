@@ -88,6 +88,19 @@ class TrackerCacheTest(unittest.TestCase):
                     cve_patch.load_tracker(cache_dir)
             self.assertFalse((cache_dir / cve_patch.CACHE_NAME).exists())
 
+    def test_good_download_replaces_cache_without_leaving_temp_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            tracker = {"demo": {"CVE-2024-0001": {"releases": {}}}}
+            with mock.patch.object(
+                cve_patch, "http_get", return_value=json.dumps(tracker).encode("utf-8")
+            ):
+                result = cve_patch.load_tracker(cache_dir, max_age=10)
+            self.assertEqual(result, tracker)
+            path = cache_dir / cve_patch.CACHE_NAME
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), tracker)
+            self.assertEqual([p.name for p in cache_dir.iterdir()], [cve_patch.CACHE_NAME])
+
     def test_host_env_strips_api_key(self):
         with mock.patch.dict(os.environ, {"LLM_API_KEY": "secret", "KEEP": "yes"}):
             env = cve_patch._host_env()

@@ -26,6 +26,7 @@ import re
 import socket
 import subprocess
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -218,12 +219,15 @@ def load_tracker(cache_dir: Path, max_age: float = 6 * 3600) -> dict:
         except (UnicodeDecodeError, ValueError):
             tracker = None
         if isinstance(tracker, dict):
-            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{path.name}.", suffix=".tmp", dir=cache_dir
+            )
             try:
-                tmp.write_bytes(data)
-                tmp.replace(path)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                os.replace(tmp_name, path)
             finally:
-                tmp.unlink(missing_ok=True)
+                Path(tmp_name).unlink(missing_ok=True)
             return tracker
     if cached is not None:
         return cached
