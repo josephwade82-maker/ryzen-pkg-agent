@@ -14,12 +14,12 @@ RUN sed -i -e 's/^Components: .*/Components: main universe restricted multiverse
       ccache mold lld \
       cmake ninja-build meson pkg-config autoconf automake libtool \
       gcc g++ gfortran clang rustc cargo \
-      hyperfine ca-certificates git python3 xz-utils \
+      hyperfine ca-certificates gpgv git python3 xz-utils \
       sbuild mmdebstrap uidmap reprepro \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/ryzen-agent
-COPY ryzen_pkg_agent.py cve_patch.py ./
+COPY ryzen_pkg_agent.py cve_patch.py ubuntu-archive-keyring.gpg ./
 
 ARG USER_UID=1000
 RUN existing="$(getent passwd "${USER_UID}" | cut -d: -f1 || true)" \

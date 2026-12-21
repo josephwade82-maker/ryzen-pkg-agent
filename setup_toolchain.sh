@@ -25,7 +25,7 @@ apt-get install -y --no-install-recommends \
   ccache mold lld \
   cmake ninja-build meson pkg-config autoconf automake libtool \
   gcc g++ gfortran clang rustc cargo \
-  hyperfine ca-certificates git python3 xz-utils \
+  hyperfine ca-certificates gpgv git python3 xz-utils \
   sbuild mmdebstrap uidmap reprepro
 ccache --max-size=5G || true
 

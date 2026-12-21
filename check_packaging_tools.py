@@ -170,6 +170,13 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="packaging-tools-") as tmp_name:
             root = Path(args.work_dir).resolve() if args.work_dir else Path(tmp_name)
             root.mkdir(parents=True, exist_ok=True)
+            if args.work_dir:
+                for name in ("bin", "home", "work", "repo", "perf-only-bin"):
+                    path = root / name
+                    if path.is_symlink() or path.is_file():
+                        path.unlink()
+                    elif path.exists():
+                        shutil.rmtree(path)
             bin_dir = root / "bin"
             bin_dir.mkdir(exist_ok=True)
             write_wrapper(bin_dir, "sbuild", SBUILD_WRAPPER)

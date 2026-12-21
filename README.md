@@ -19,6 +19,7 @@ use **Ubuntu 26.04 LTS** instead. The scripts also work there (GCC 15.2, LLVM 21
 | `ryzen_pkg_agent.py` | Main pipeline: fetch, plan, CVE check, build with repair, PGO, tests, flag check, benchmark. |
 | `cve_patch.py` | Finds open CVEs for the fetched version, fetches official patches, checks and applies them. |
 | `Dockerfile` | Ubuntu 26.10 image with the full toolchain. |
+| `ubuntu-archive-keyring.gpg` | Pinned local Ubuntu archive keyring for debootstrap Release checks. |
 | `setup_toolchain.sh` | Installs the same tools on an Ubuntu 26.10 or 26.04 host and enables `deb-src`. |
 | `check_test_gate.py` | Self-check: a tuned build with broken behavior must fail the test gate. |
 | `check_pipeline.py` | Self-check: the full pipeline runs offline with a fake LLM server, fixture package, and fake sbuild, reprepro, and pperf (sampler) commands. |
@@ -29,6 +30,8 @@ use **Ubuntu 26.04 LTS** instead. The scripts also work there (GCC 15.2, LLVM 21
 | `check_benchmark_real.py` | Benchmark check: runs the agent benchmark with a real `hyperfine` binary and a tiny compiled C program. |
 | `check_packaging_tools.py` | Self-check: runs the sbuild, reprepro, EECS-NTNU pperf (`sampler`), and Linux perf fallback paths with small executable wrappers. |
 | `check_packaging_tools_real.py` | Optional real-tool check: builds with real sbuild and publishes with real reprepro. |
+| `check_debootstrap_real.py` | Real chroot setup check: bootstraps with the debootstrap fallback, verifies gpgv and the pinned keyring, and builds a small package. |
+| `check_setup_real.py` | Real end-to-end setup check: builds the Docker image, checks gpgv and the Ubuntu keyring in a container, and runs the real chroot setup check. |
 | `verify_provenance.py` | Checks a built `.deb` against `provenance.json` and prints the review details. |
 | `check_releases.py` | Release check runner: builds or reuses a chroot for each supported Ubuntu release and runs `check_chroot.py` on each one. |
 
@@ -65,15 +68,34 @@ in the container, so mount only a dedicated work directory, not sensitive host f
 ## Continuous integration
 
 `.github/workflows/checks.yml` runs on each push and pull request. It runs all
-Python unit tests and the offline pipeline check (`check_pipeline.py`) on
-`ubuntu-latest`. The pipeline step builds a fresh clean chroot with network
-access, so it takes a few minutes. It uses a fake LLM server and needs no LLM
-key. The workflow runs the pipeline check as root (`sudo`) so chroot setup does
-not depend on user namespaces. A separate job builds the `Dockerfile` and runs
-the image entry point with `--help`, so image build breaks show up in CI. The
-`hyperfine` job runs `check_benchmark_real.py` with real hyperfine `1.20.0` and
-`2.0.0` binaries and a tiny compiled C program. The job fails if a binary download
-fails or its SHA-256 checksum does not match.
+Python unit tests, the offline pipeline check (`check_pipeline.py`), and the
+packaging tool self-check on `ubuntu-latest`. The pipeline step builds a fresh
+clean chroot with network access, so it takes a few minutes. It uses a fake LLM
+server and needs no LLM key. A separate job checks that the `Dockerfile` base
+image is pinned by digest and runs `check_setup_real.py` as root (`sudo`). That
+check builds the Docker image, verifies `gpgv` and the Ubuntu keyring in a
+container, builds a small package in the container, and runs the real chroot
+bootstrap check on the Ubuntu mirror. The chroot check verifies `gpgv`, the
+pinned keyring, and a small package build. The `hyperfine` job runs
+`check_benchmark_real.py` with real hyperfine `1.20.0` and `2.0.0` binaries and
+a tiny compiled C program. The job fails if a binary download fails or its
+SHA-256 checksum does not match.
+
+Pinned download sources were live-checked on 2026-12-20 UTC and matched the
+pinned values:
+
+- Docker image `ubuntu:26.10`: digest
+  `sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd`.
+  Source: Docker Hub registry manifest for `library/ubuntu` tag `26.10` at
+  `https://registry-1.docker.io/v2/library/ubuntu/manifests/26.10`. The returned
+  manifest digest matched the `Docker-Content-Digest` header and the same digest
+  computed from the response body.
+- hyperfine `1.20.0` archive SHA-256:
+  `3285ec7959285288137043dd81dce0dde056227018a8277532d9a364b4f03c2b`.
+  Source: `https://github.com/sharkdp/hyperfine/releases/download/v1.20.0/hyperfine-v1.20.0-x86_64-unknown-linux-musl.tar.gz`.
+- hyperfine `2.0.0` archive SHA-256:
+  `38e59087bd65520930a13cf513d8a493b7043741e8ad62349a8a9929eb61bc5c`.
+  Source: `https://github.com/sharkdp/hyperfine/releases/download/v2.0.0/hyperfine-v2.0.0-x86_64-unknown-linux-musl.tar.gz`.
 
 `.github/workflows/weekly-release.yml` runs every Monday at 03:17 UTC and can
 also be started by hand with `workflow_dispatch`. It runs
@@ -134,7 +156,7 @@ architecture. On success it prints the applied CVE patches, build flags, and
 benchmark result for review. If `--provenance` is omitted, it reads
 `provenance.json` next to the `.deb` file.
 
-Successful builds, passing tests, and completed benchmarks are cached under `WORK_DIR/cache/<package>/<build-key>/`. The build key covers the fetched and patched source tree, plan, build flags, target arch, builder, sandbox identity (mode, release, chroot root), compiler version, sbuild version, other toolchain versions, and PGO workload. Test entries also include the test command, and benchmark entries include the command, run count, pinned CPU, stock binary, and hyperfine version. On the next run with the same inputs, the agent prints a cache hit and reuses the build, test result, and benchmark result. A late failure after those stages therefore does not force a full rerun. Fetch, plan, and CVE stages still run before the cache check. Build cache entries store checksums for their cached source tree, `.deb` files, patches, and build log. The agent verifies these checksums on restore and removes a corrupt cache key so the build runs again. The agent keeps up to `N` newest build cache entries per package (default `3`, set with `--cache-keep`) and removes older key folders after saving a new build cache entry. Remove `WORK_DIR/cache` to force fresh builds and tests, or use `--refresh-cache` to ignore cached results for one run without deleting the cache folder. When a fresh build is saved with `--refresh-cache`, old test and benchmark cache entries under that build key are cleared, so an interrupted refresh cannot let a later run reuse old results. Fresh results replace the saved cache entries.
+Successful builds, passing tests, and completed benchmarks are cached under `WORK_DIR/cache/<package>/<build-key>/`. The build key covers the fetched and patched source tree, plan, build flags, target arch, builder, sandbox identity (mode, release, chroot root), compiler version, sbuild version, other toolchain versions, and PGO workload. Test entries also include the test command, and benchmark entries include the command, run count, pinned CPU, stock binary, and hyperfine version. On the next run with the same inputs, the agent prints a cache hit and reuses the build, test result, and benchmark result. A late failure after those stages therefore does not force a full rerun. Fetch, plan, and CVE stages still run before the cache check. Build cache entries store checksums for their cached source tree, `.deb` files, patches, and build log. The agent verifies these checksums on restore and removes a corrupt cache key so the build runs again. Test and benchmark cache entries also store checksums for their result, log, and benchmark files; the agent removes a damaged entry so it cannot count as a cached pass or result. The agent keeps up to `N` newest build cache entries per package (default `3`, set with `--cache-keep`) and removes older key folders after saving a new build cache entry. Remove `WORK_DIR/cache` to force fresh builds and tests, or use `--refresh-cache` to ignore cached results for one run without deleting the cache folder. When a fresh build is saved with `--refresh-cache`, old test and benchmark cache entries under that build key are cleared, so an interrupted refresh cannot let a later run reuse old results. Fresh results replace the saved cache entries.
 
 The agent replaces the value of `LLM_API_KEY` with `[REDACTED]` in state files, logs, error output, reports, provenance manifests, and captured subprocess output.
 
@@ -174,6 +196,22 @@ silently using a host library, and the `.deb` cannot link to host-only files.
    25.04), the agent downloads `debootstrap` from the Ubuntu mirror and builds the
    base root file system with `debootstrap --variant=minbase` instead. It needs no
    root access, like the base-image path.
+   The debootstrap fallback requires `gpgv` and the Ubuntu archive keyring. It uses
+   the host keyring or the pinned local copy, and checks the local copy against its
+   expected SHA-256. If `gpgv` or a trusted keyring is missing, the agent stops
+   with a clear error that starts `debootstrap needs gpgv` or
+   `debootstrap needs the Ubuntu archive keyring`. It does not download the keyring
+   from the mirror.
+   Before the chroot exists, the agent fetches `Packages.gz` to find the
+   `debootstrap` package and its checksum. This `Packages.gz` fetch is not checked
+   with `gpgv`. The accepted trust model for that fetch is HTTPS plus the in-file
+   checksum: `Packages.gz` is fetched only over HTTPS with normal certificate
+   checks, the mirror supplies the checksum, and the downloaded `.deb` must match
+   it. HTTPS authenticates the mirror connection and protects `Packages.gz` in
+   transit. The in-file checksum binds the `.deb` file to that metadata. After that,
+   the main chroot bootstrap uses `gpgv`, `--force-check-gpg`, and the pinned
+   Ubuntu keyring to verify the signed Ubuntu Release file. The agent does not
+   skip GPG verification for the main bootstrap.
 2. It writes APT sources (main, universe, updates, security, with `deb-src`) and
    installs the toolchain: compilers, debhelper, fakeroot, quilt, dpkg-repack, ccache,
    mold, lld, cmake, meson, Rust, and friends.
@@ -433,6 +471,37 @@ check, dirty paths, package changes, and host tool versions:
 
 ```bash
 python3 check_chroot.py --sysroot /path/to/chroot --arch native --report report.json
+```
+
+`check_debootstrap_real.py` uses the real Ubuntu mirror and network access with
+no mocks. It checks the bundled pinned local keyring SHA-256 and uses real `gpgv`
+to verify the Ubuntu `InRelease` signature with that keyring. It downloads,
+checksum-verifies, and extracts the real `debootstrap` package, then runs real
+`debootstrap` with `--force-check-gpg` and the trusted Ubuntu keyring. It then
+installs `build-essential` and `fakeroot` in the new chroot and builds a tiny
+fixture package. It verifies the built `.deb` metadata and runs the built binary.
+Run it on a host with `gpgv`, `dpkg-deb`, network access, and either root or
+working user namespaces:
+
+```bash
+python3 check_debootstrap_real.py
+```
+
+`check_setup_real.py` runs both setup paths end to end. The Docker stage builds
+the repository `Dockerfile` and checks that the image entry point runs `--help`.
+In a container, it checks the non-root `builder` user, the `host`/`dpkg`
+environment defaults, `gpgv`, and the copied Ubuntu keyring SHA-256. It fetches a
+real Ubuntu `InRelease` file and verifies it with `gpgv` and that keyring. It also
+builds one small package with `dpkg-buildpackage` inside the container. The
+chroot stage runs `check_debootstrap_real.py`. Each stage reports its own pass or
+fail, and a failure in one stage does not skip the other. Use `--docker-only` or
+`--chroot-only` to run one stage. The Docker stage needs Docker and its daemon.
+The chroot stage needs `gpgv`, `dpkg-deb`, network access, and either root or
+working user namespaces:
+
+```bash
+python3 check_setup_real.py
+python3 check_setup_real.py --chroot-only --dist noble
 ```
 
 `check_releases.py` runs `check_chroot.py` on each supported Ubuntu release:

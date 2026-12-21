@@ -95,6 +95,27 @@ def host_cpu_flags() -> set[str]:
         pass
     return set()
 
+# Options that take a separate argument. Drop that argument too.
+DENY_FLAG_WITH_ARG = (
+    "-Xlinker",
+    "-Xpreprocessor",
+    "-Xassembler",
+    "-Xclang",
+    "-include",
+    "-imacros",
+    "-iprefix",
+    "-iwithprefix",
+    "-iwithprefixbefore",
+    "-specs",
+    "-wrapper",
+    "-iplugindir",
+)
+
+# Rust -C values that change the linker or pass raw LLVM arguments.
+_RUST_DENY_VALUE_PREFIXES = (
+    "linker=", "linker-flavor=", "link-arg", "link-self-contained=", "llvm-args=",
+)
+
 # Flags that break ABI or hardened defaults. The agent never adds them.
 DENY_PREFIXES = (
     "-ffast-math",
@@ -104,13 +125,18 @@ DENY_PREFIXES = (
     "-D_FORTIFY_SOURCE=0",
     "-fno-hardened",
     "-fplugin",
-    "-specs=",
+    "-fpass-plugin",
     "-B",
     "-L",
     "-I",
+    "--include",
     "-isystem",
     "-iquote",
     "-idirafter",
+    "-Clink",
+    "-Cllvm-args",
+    *_RUST_DENY_VALUE_PREFIXES,
+    "-Wa,",
     "-no-pie",
     "-nopie",
     "-fno-pie",
@@ -119,15 +145,13 @@ DENY_PREFIXES = (
     "-fno-PIC",
     "-fcf-protection=none",
     "-fno-cf-protection",
+    "--sysroot",
+    "-isysroot",
     "-z",
     "--execstack",
     "--no-relro",
-    "-Wl,-z,execstack",
-    "-Wl,--execstack",
-    "-Wl,-z,norelro",
-    "-Wl,--no-relro",
-    "-Wl,-rpath",
-    "-Wl,--dynamic-linker",
+    "-Wp,",
+    *DENY_FLAG_WITH_ARG,
 )
 
 DEFAULT_PLAN = {
@@ -139,6 +163,46 @@ DEFAULT_PLAN = {
 }
 
 SAFE_FLAG_RE = re.compile(r"^[A-Za-z0-9_+=,.-]+$")
+_SAFE_LINKERS = frozenset({"bfd", "gold", "lld", "mold"})
+
+# Linker options passed through -Wl, use commas as separators. Check each part,
+# because a safe option can hide a dangerous one after a comma.
+_WL_DENY_LONG = (
+    "--rpath", "--rpath-link", "--library-path", "--dynamic-linker",
+    "--version-script", "--plugin", "--plugin-opt", "--script",
+    "--just-symbols", "--dependency-file", "--execstack", "--no-relro",
+    "--output", "--Map",
+)
+_WL_DENY_PREFIXES = (
+    "-R", "-rpath", "-L", "-library-path", "-dynamic-linker",
+    "-version-script", "-plugin", "-T", "-script", "-just-symbols",
+    "-Map", "-dependency-file", "-o", "-execstack", "-no-relro",
+    *_WL_DENY_LONG,
+)
+_WL_DENY_Z_VALUES = frozenset({"execstack", "norelro", "no-relro"})
+
+
+def _wl_token_banned(token: str) -> bool:
+    parts = token[len("-Wl,"):].split(",")
+    for i, part in enumerate(parts):
+        if part == "-z":
+            if i + 1 < len(parts) and parts[i + 1] in _WL_DENY_Z_VALUES:
+                return True
+        elif part.startswith("-z="):
+            if part[3:] in _WL_DENY_Z_VALUES:
+                return True
+        elif part.startswith(("-zexecstack", "-znorelro", "-zno-relro")):
+            return True
+        elif part.startswith(_WL_DENY_PREFIXES):
+            return True
+        else:
+            name = part.split("=", 1)[0]
+            if (len(name) >= 3 and name.startswith("--")
+                    and any(full.startswith(name) for full in _WL_DENY_LONG)):
+                return True
+    return False
+
+
 DEB_PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+$")
 
 # A C/C++/Fortran compile command in a build log. Link lines do not match.
@@ -281,19 +345,28 @@ REDACTED = "[REDACTED]"
 CACHE_SCHEMA = 1
 DEFAULT_CACHE_KEEP = 3
 BUILD_LOG_NAME_RE = re.compile(r"^build-[1-9]\d*\.log$")
+TEST_LOG_NAME_RE = re.compile(r"^tests(?:-rerun)?\.log$")
+CACHE_FILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+CACHE_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 TEMP_CACHE_DIR_RE = re.compile(r"^\.(?:build-tmp-|[0-9a-f]{64}\.tmp-)(\d+)$")
 
 
+def safe_cache_rel_path(rel: str) -> bool:
+    """Return True when a cached file path has only simple relative names."""
+    if not isinstance(rel, str) or not rel or rel.startswith("/"):
+        return False
+    parts = rel.split("/")
+    return all(part not in (".", "..") and CACHE_FILE_NAME_RE.fullmatch(part) for part in parts)
+
+
 def pid_is_running(pid: int) -> bool:
-    """Return True when a process with this PID exists."""
+    """Return True unless the PID is clearly not running."""
     if pid <= 0:
         return False
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except (ProcessLookupError, OverflowError):
         return False
-    except PermissionError:
-        return True
     except OSError:
         return True
     return True
@@ -568,13 +641,32 @@ def sanitize_flags(raw, field: str) -> str:
     if not isinstance(raw, str):
         return ""
     kept = []
-    for token in raw.split():
+    tokens = raw.split()
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if field == "rustflags" and token == "-C" and i + 1 < len(tokens):
+            value = tokens[i + 1]
+            if (not SAFE_FLAG_RE.match(value)
+                    or value.startswith(_RUST_DENY_VALUE_PREFIXES)):
+                print(f"      [safety] drop banned flag in {field}: {token} {value}")
+                i += 2
+                continue
         if not SAFE_FLAG_RE.match(token):
             print(f"      [safety] drop unsafe token in {field}: {token!r}")
+        elif token in DENY_FLAG_WITH_ARG:
+            print(f"      [safety] drop banned flag in {field}: {token}")
+            if i + 1 < len(tokens):
+                i += 1
+        elif token.startswith("-fuse-ld=") and token[len("-fuse-ld="):] not in _SAFE_LINKERS:
+            print(f"      [safety] drop banned flag in {field}: {token}")
+        elif token.startswith("-Wl,") and _wl_token_banned(token):
+            print(f"      [safety] drop banned flag in {field}: {token}")
         elif token.startswith(DENY_PREFIXES):
             print(f"      [safety] drop banned flag in {field}: {token}")
         else:
             kept.append(token)
+        i += 1
     return " ".join(kept)
 
 
@@ -912,6 +1004,8 @@ def debootstrap_package_info(packages_text: str) -> tuple[str, str] | None:
 
 
 UBUNTU_KEYRING_PATH = Path("/usr/share/keyrings/ubuntu-archive-keyring.gpg")
+UBUNTU_KEYRING_LOCAL_PATH = Path(__file__).resolve().with_name("ubuntu-archive-keyring.gpg")
+UBUNTU_KEYRING_LOCAL_SHA256 = "80a36b0a6de2f69f49d2df75ef473ccde121e9e190b9ea01d20a4f63778d5c31"
 HOST_CA_BUNDLE_PATH = Path("/etc/ssl/certs/ca-certificates.crt")
 
 
@@ -1134,7 +1228,15 @@ class CleanChroot:
         os.chmod(self.root / "tmp", 0o1777)
 
     def _mirror_package_info(self, package: str) -> tuple[str, str]:
-        """Return (pool path, checksum) for a package from the mirror."""
+        """Return (pool path, checksum) for a package from the mirror.
+
+        Trust model: Packages.gz is fetched only over HTTPS with normal
+        certificate checks. The mirror provides the package checksum, and the
+        downloaded .deb must match it. Packages.gz is not checked with gpgv
+        here because this helper runs before the chroot exists. The main
+        chroot bootstrap is checked by debootstrap with gpgv, --force-check-gpg,
+        and the pinned Ubuntu keyring against the signed Release file.
+        """
         mirror = require_https_url(self.mirror)
         for dist in (self.series, self.series + "-updates"):
             url = f"{mirror}/dists/{dist}/main/binary-{self.arch}/Packages.gz"
@@ -1226,35 +1328,8 @@ class CleanChroot:
         complete.write_text("ok\n", encoding="utf-8")
         return script, db_dir
 
-    def _supply_ubuntu_keyring(self, say=print) -> Path:
-        """Extract the Ubuntu keyring package from the mirror."""
-        supplied = self.state_dir / "ubuntu-archive-keyring.gpg"
-        if _resolved_within(supplied, self.state_dir) and supplied.is_file():
-            return supplied
-        say("      Downloading ubuntu-keyring from the mirror ...")
-        extract = self.state_dir / "ubuntu-keyring-root"
-        self._extract_mirror_package("ubuntu-keyring", extract)
-        source = extract / "usr" / "share" / "keyrings" / "ubuntu-archive-keyring.gpg"
-        if not source.is_file():
-            shutil.rmtree(extract, ignore_errors=True)
-            raise RuntimeError("The ubuntu-keyring package has an unexpected layout")
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{supplied.name}.", suffix=".tmp", dir=self.state_dir
-        )
-        os.close(fd)
-        tmp = Path(tmp_name)
-        try:
-            shutil.copy2(source, tmp)
-            tmp.replace(supplied)
-        except OSError:
-            tmp.unlink(missing_ok=True)
-            raise
-        finally:
-            shutil.rmtree(extract, ignore_errors=True)
-        return supplied
-
-    def _debootstrap_gpg(self, say=print) -> Path:
-        """Check gpgv and return the Ubuntu keyring for Release verification."""
+    def _debootstrap_gpg(self) -> Path:
+        """Check gpgv and return a trusted Ubuntu keyring for Release verification."""
         if not shutil.which("gpgv"):
             raise RuntimeError(
                 "debootstrap needs gpgv to verify Ubuntu Release signatures, but gpgv was not found. "
@@ -1262,30 +1337,39 @@ class CleanChroot:
             )
         if UBUNTU_KEYRING_PATH.is_file():
             return UBUNTU_KEYRING_PATH
+        local = UBUNTU_KEYRING_LOCAL_PATH
         try:
-            return self._supply_ubuntu_keyring(say)
-        except (RuntimeError, OSError) as exc:
-            raise RuntimeError(
-                "debootstrap needs the Ubuntu archive keyring for GPG verification, but "
-                f"{UBUNTU_KEYRING_PATH} is missing and could not be supplied: {exc}. "
-                "Install the ubuntu-keyring package or use --sysroot/--sandbox host."
-            ) from exc
+            local_ok = local.is_file() and sha256_file(local) == UBUNTU_KEYRING_LOCAL_SHA256
+        except OSError:
+            local_ok = False
+        if local_ok:
+            return local
+        raise RuntimeError(
+            "debootstrap needs the Ubuntu archive keyring for GPG verification, but "
+            f"{UBUNTU_KEYRING_PATH} is missing and the pinned local copy {local} is missing, "
+            "unreadable, or does not match its expected SHA-256. Install the ubuntu-keyring "
+            "package or restore the pinned copy. The agent will not download the keyring from the mirror."
+        )
 
-    def _bootstrap_debootstrap(self, say=print) -> None:
-        """Create the chroot root filesystem with debootstrap."""
-        script, db_dir = self._debootstrap_from_mirror(say)
-        keyring = self._debootstrap_gpg(say)
-        say(f"      Bootstrapping {self.series} with debootstrap ...")
-        if self.root.exists():
-            shutil.rmtree(self.root)
-        self.root.mkdir(parents=True)
+    def _debootstrap_command(self, script: Path, db_dir: Path, keyring: Path) -> list[str]:
+        """Return the debootstrap command that always checks the Release GPG signature."""
         mirror = require_https_url(self.mirror)
-        cmd = self._unshare() + [
+        return self._unshare() + [
             "env", "TAR_OPTIONS=--no-same-owner", f"DEBOOTSTRAP_DIR={db_dir}",
             str(script), "--foreign", "--variant=minbase",
             f"--arch={self.arch}", f"--keyring={keyring}", "--force-check-gpg",
             self.series, str(self.root), mirror,
         ]
+
+    def _bootstrap_debootstrap(self, say=print) -> None:
+        """Create the chroot root filesystem with debootstrap."""
+        keyring = self._debootstrap_gpg()
+        script, db_dir = self._debootstrap_from_mirror(say)
+        say(f"      Bootstrapping {self.series} with debootstrap ...")
+        if self.root.exists():
+            shutil.rmtree(self.root)
+        self.root.mkdir(parents=True)
+        cmd = self._debootstrap_command(script, db_dir, keyring)
         rc, out, err = run(cmd)
         if rc != 0:
             raise RuntimeError("debootstrap first stage failed:\n" + tail(err or out, 2000))
@@ -1648,6 +1732,53 @@ class DebianOptimizerAgent:
         except OSError as exc:
             print(f"      warning: could not remove corrupt build cache: {exc}")
 
+    def drop_corrupt_cache_entry(self, label: str, entry: Path, key: str, reason: str) -> None:
+        """Remove one corrupt test or benchmark cache entry."""
+        print(f"      {label} cache entry {key[:12]} is corrupt ({reason}); removing it.")
+        try:
+            if entry.is_symlink():
+                entry.unlink()
+            elif entry.exists():
+                shutil.rmtree(entry)
+        except OSError as exc:
+            print(f"      warning: could not remove corrupt {label.lower()} cache: {exc}")
+
+    def read_result_cache_meta(self, entry: Path, build_key: str, key: str) -> tuple[dict | None, str]:
+        meta_path = entry / "meta.json"
+        if not meta_path.is_file():
+            return None, "missing cached files"
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, "unreadable metadata"
+        if (not isinstance(meta, dict) or meta.get("schema") != CACHE_SCHEMA
+                or meta.get("key") != key or meta.get("build_key") != build_key):
+            return None, "wrong cache metadata"
+        return meta, ""
+
+    def result_cache_is_valid(self, entry: Path, meta: dict) -> tuple[bool, str]:
+        """Check cached test or benchmark files against the saved checksums."""
+        checksums = meta.get("checksums")
+        if not isinstance(checksums, dict) or not checksums:
+            return False, "missing checksums"
+        for rel, expected in checksums.items():
+            if not isinstance(rel, str) or not isinstance(expected, str):
+                return False, "invalid checksum metadata"
+            if not safe_cache_rel_path(rel):
+                return False, "invalid cached file path"
+            path = entry / rel
+            if path.is_symlink() or not path.is_file() or sha256_file(path) != expected:
+                return False, f"checksum mismatch for {rel}"
+        for path in entry.rglob("*"):
+            rel = path.relative_to(entry).as_posix()
+            if path.is_symlink():
+                return False, f"unexpected cached symlink {rel}"
+            if not path.is_file():
+                continue
+            if rel != "meta.json" and rel not in checksums:
+                return False, f"unexpected cached file {rel}"
+        return True, ""
+
     def build_cache_is_valid(self, key: str, entry: Path, meta: dict) -> tuple[bool, str]:
         """Check cached build files against the saved checksums."""
         checksums = meta.get("checksums")
@@ -1842,10 +1973,10 @@ class DebianOptimizerAgent:
                     if not match or pid_is_running(int(match.group(1))):
                         continue
                     try:
-                        if path.is_symlink() or path.is_file():
-                            path.unlink()
-                        else:
+                        if path.is_dir() and not path.is_symlink():
                             shutil.rmtree(path)
+                        else:
+                            path.unlink()
                         removed.append(path)
                     except OSError as exc:
                         print(f"      warning: could not remove temp cache {path.name}: {exc}")
@@ -1895,31 +2026,77 @@ class DebianOptimizerAgent:
         if self.refresh_cache_requested():
             print("      Cache refresh: ignoring cached tests.")
             return False
+        if not (isinstance(build_key, str) and CACHE_KEY_RE.fullmatch(build_key)
+                and isinstance(test_key, str) and CACHE_KEY_RE.fullmatch(test_key)):
+            print("      Tests cache entry has an unsafe cache key; ignoring it.")
+            return False
         entry = self.cache_root() / build_key / "tests" / test_key
+        if not entry.exists():
+            return False
         result_path = entry / "result.json"
-        if not result_path.is_file():
+        logs_dir = entry / "logs"
+        if (entry.is_symlink() or not entry.is_dir()
+                or not result_path.is_file() or not logs_dir.is_dir()):
+            self.drop_corrupt_cache_entry("Tests", entry, test_key, "missing cached files")
+            return False
+        meta, reason = self.read_result_cache_meta(entry, build_key, test_key)
+        if meta is None:
+            self.drop_corrupt_cache_entry("Tests", entry, test_key, reason)
+            return False
+        valid, reason = self.result_cache_is_valid(entry, meta)
+        if not valid:
+            self.drop_corrupt_cache_entry("Tests", entry, test_key, reason)
             return False
         try:
             result = json.loads(result_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            self.drop_corrupt_cache_entry("Tests", entry, test_key, "unreadable result")
             return False
         if not isinstance(result, dict) or result.get("ok") is not True:
+            self.drop_corrupt_cache_entry("Tests", entry, test_key, "invalid result")
             return False
-        logs_dir = entry / "logs"
+        runs = result.get("runs", [])
+        if not isinstance(runs, list) or any(not isinstance(run, dict) for run in runs):
+            self.drop_corrupt_cache_entry("Tests", entry, test_key, "invalid result")
+            return False
+        checksums = meta["checksums"]
+        for rel in checksums:
+            if rel != "result.json" and not (
+                rel.startswith("logs/") and TEST_LOG_NAME_RE.fullmatch(rel[5:])
+            ):
+                self.drop_corrupt_cache_entry("Tests", entry, test_key, "invalid cached file name")
+                return False
+        log_names = []
+        for run in runs:
+            raw = run.get("log")
+            name = Path(str(raw)).name if raw else ""
+            if name and not TEST_LOG_NAME_RE.fullmatch(name):
+                self.drop_corrupt_cache_entry("Tests", entry, test_key, "invalid cached log name")
+                return False
+            if name:
+                log_names.append(name)
+        final_log = result.get("log")
+        final_name = Path(str(final_log)).name if final_log else ""
+        if final_name and not TEST_LOG_NAME_RE.fullmatch(final_name):
+            self.drop_corrupt_cache_entry("Tests", entry, test_key, "invalid cached log name")
+            return False
+        if final_name:
+            log_names.append(final_name)
+        for name in sorted(set(log_names)):
+            if f"logs/{name}" not in checksums or not (logs_dir / name).is_file():
+                self.drop_corrupt_cache_entry("Tests", entry, test_key, f"missing cached log {name}")
+                return False
         try:
-            for run in result.get("runs", []):
-                if isinstance(run, dict):
-                    old = Path(str(run.get("log", "")))
-                    if old.name:
-                        dest = self.pkg_work / old.name
-                        if (logs_dir / old.name).is_file():
-                            shutil.copy2(logs_dir / old.name, dest)
-                        run["log"] = str(dest)
-            old = Path(str(result.get("log", "")))
+            for run in runs:
+                old = Path(str(run.get("log", "")))
+                if old.name:
+                    dest = self.pkg_work / old.name
+                    shutil.copy2(logs_dir / old.name, dest)
+                    run["log"] = str(dest)
+            old = Path(str(final_log)) if final_log else Path("")
             if old.name:
                 dest = self.pkg_work / old.name
-                if (logs_dir / old.name).is_file():
-                    shutil.copy2(logs_dir / old.name, dest)
+                shutil.copy2(logs_dir / old.name, dest)
                 result["log"] = str(dest)
             result["cached"] = True
             result["cache_key"] = test_key
@@ -1939,19 +2116,33 @@ class DebianOptimizerAgent:
                 shutil.rmtree(tmp)
             logs_dir = tmp / "logs"
             logs_dir.mkdir(parents=True)
+            checksums = {}
             copied = set()
             for run in result.get("runs", []):
                 if not isinstance(run, dict):
                     continue
                 path = Path(str(run.get("log", "")))
                 if path.is_file() and path.name not in copied:
-                    shutil.copy2(path, logs_dir / path.name)
+                    dest = logs_dir / path.name
+                    shutil.copy2(path, dest)
+                    checksums[f"logs/{path.name}"] = sha256_file(dest)
                     copied.add(path.name)
             final = Path(str(result.get("log", "")))
             if final.is_file() and final.name not in copied:
-                shutil.copy2(final, logs_dir / final.name)
+                dest = logs_dir / final.name
+                shutil.copy2(final, dest)
+                checksums[f"logs/{final.name}"] = sha256_file(dest)
             saved = {k: v for k, v in result.items() if k not in ("cached", "cache_key")}
-            (tmp / "result.json").write_text(self.redacted_json(saved), encoding="utf-8")
+            result_path = tmp / "result.json"
+            result_path.write_text(self.redacted_json(saved), encoding="utf-8")
+            checksums["result.json"] = sha256_file(result_path)
+            meta = {
+                "schema": CACHE_SCHEMA,
+                "key": test_key,
+                "build_key": build_key,
+                "checksums": checksums,
+            }
+            (tmp / "meta.json").write_text(self.redacted_json(meta), encoding="utf-8")
             if entry.exists():
                 shutil.rmtree(entry)
             tmp.replace(entry)
@@ -1979,17 +2170,38 @@ class DebianOptimizerAgent:
         if self.refresh_cache_requested():
             print("      Cache refresh: ignoring cached benchmark.")
             return False
+        if not (isinstance(build_key, str) and CACHE_KEY_RE.fullmatch(build_key)
+                and isinstance(bench_key, str) and CACHE_KEY_RE.fullmatch(bench_key)):
+            print("      Benchmark cache entry has an unsafe cache key; ignoring it.")
+            return False
         entry = self.cache_root() / build_key / "benchmark" / bench_key
+        if not entry.exists():
+            return False
         result_path = entry / "result.json"
         bench_json = entry / "bench.json"
-        if not result_path.is_file() or not bench_json.is_file():
+        if (entry.is_symlink() or not entry.is_dir()
+                or not result_path.is_file() or not bench_json.is_file()):
+            self.drop_corrupt_cache_entry("Benchmark", entry, bench_key, "missing cached files")
+            return False
+        meta, reason = self.read_result_cache_meta(entry, build_key, bench_key)
+        if meta is None:
+            self.drop_corrupt_cache_entry("Benchmark", entry, bench_key, reason)
+            return False
+        valid, reason = self.result_cache_is_valid(entry, meta)
+        if not valid:
+            self.drop_corrupt_cache_entry("Benchmark", entry, bench_key, reason)
             return False
         try:
             stage = json.loads(result_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            self.drop_corrupt_cache_entry("Benchmark", entry, bench_key, "unreadable result")
             return False
         if (not isinstance(stage, dict) or stage.get("error")
                 or not stage.get("verdict")):
+            self.drop_corrupt_cache_entry("Benchmark", entry, bench_key, "invalid result")
+            return False
+        if set(meta["checksums"]) != {"bench.json", "result.json"}:
+            self.drop_corrupt_cache_entry("Benchmark", entry, bench_key, "invalid cached file set")
             return False
         try:
             out_json = self.pkg_work / "bench.json"
@@ -2015,9 +2227,21 @@ class DebianOptimizerAgent:
             if tmp.exists():
                 shutil.rmtree(tmp)
             tmp.mkdir(parents=True)
-            shutil.copy2(out_json, tmp / "bench.json")
+            bench_dest = tmp / "bench.json"
+            shutil.copy2(out_json, bench_dest)
             saved = {k: v for k, v in stage.items() if k not in ("cached", "cache_key")}
-            (tmp / "result.json").write_text(self.redacted_json(saved), encoding="utf-8")
+            result_path = tmp / "result.json"
+            result_path.write_text(self.redacted_json(saved), encoding="utf-8")
+            meta = {
+                "schema": CACHE_SCHEMA,
+                "key": bench_key,
+                "build_key": build_key,
+                "checksums": {
+                    "bench.json": sha256_file(bench_dest),
+                    "result.json": sha256_file(result_path),
+                },
+            }
+            (tmp / "meta.json").write_text(self.redacted_json(meta), encoding="utf-8")
             if entry.exists():
                 shutil.rmtree(entry)
             tmp.replace(entry)

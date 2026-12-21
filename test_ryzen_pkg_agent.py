@@ -8,6 +8,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1021,27 +1022,48 @@ class StageCacheTest(unittest.TestCase):
     def test_cache_prune_skips_temp_dirs_of_running_processes(self):
         root = self.agent.cache_root()
         key_dir = root / ("a" * 64)
-        pid = os.getpid()
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(proc.wait, 5)
+        self.addCleanup(proc.terminate)
+        pid = proc.pid
         active = [
             key_dir / f".build-tmp-{pid}",
             key_dir / "tests" / f".{'c' * 64}.tmp-{pid}",
             key_dir / "benchmark" / f".{'d' * 64}.tmp-{pid}",
         ]
         stale = key_dir / ".build-tmp-999999999"
-        for path in active + [stale]:
+        overflow = key_dir / f".build-tmp-{'9' * 20}"
+        for path in active + [stale, overflow]:
             path.mkdir(parents=True)
             (path / "partial").write_text("partial", encoding="utf-8")
 
-        def fake_kill(target_pid, _signal):
-            if target_pid != pid:
-                raise ProcessLookupError
-
-        with mock.patch.object(ryzen_pkg_agent.os, "kill", side_effect=fake_kill):
-            removed = self.agent.prune_temp_cache_dirs()
-        self.assertEqual(removed, [stale])
+        removed = self.agent.prune_temp_cache_dirs()
+        self.assertEqual(set(removed), {stale, overflow})
         for path in active:
             self.assertTrue(path.is_dir())
         self.assertFalse(stale.exists())
+        self.assertFalse(overflow.exists())
+
+        proc.terminate()
+        proc.wait(timeout=5)
+        removed = self.agent.prune_temp_cache_dirs()
+        self.assertEqual(set(removed), set(active))
+        for path in active:
+            self.assertFalse(path.exists())
+
+    def test_pid_is_running_edge_cases(self):
+        pid_is_running = ryzen_pkg_agent.pid_is_running
+        self.assertFalse(pid_is_running(0))
+        self.assertFalse(pid_is_running(-1))
+        self.assertFalse(pid_is_running(2**64))
+        self.assertTrue(pid_is_running(os.getpid()))
+        with mock.patch.object(ryzen_pkg_agent.os, "kill", side_effect=PermissionError):
+            self.assertTrue(pid_is_running(123))
+        with mock.patch.object(ryzen_pkg_agent.os, "kill", side_effect=OSError("other")):
+            self.assertTrue(pid_is_running(123))
 
     def test_cache_prune_keeps_hidden_source_dirs(self):
         root = self.agent.cache_root()
@@ -1130,6 +1152,176 @@ class StageCacheTest(unittest.TestCase):
                  "runs": 6, "hyperfine_json": str(out_json)}
         self.agent.save_benchmark_cache(key, bench_key, stage, out_json)
         return test_key, bench_key
+
+    def test_test_cache_rejects_damaged_log_and_removes_entry(self):
+        build_key = "a" * 64
+        test_key, _ = self._save_sample_test_and_benchmark_cache(build_key)
+        entry = self.agent.cache_root() / build_key / "tests" / test_key
+        (entry / "logs" / "tests.log").write_text("damaged log\n", encoding="utf-8")
+        self.assertFalse(self.agent.restore_test_cache(build_key, test_key))
+        self.assertFalse(entry.exists())
+
+    def test_test_cache_rejects_damaged_result_and_removes_entry(self):
+        build_key = "a" * 64
+        test_key, _ = self._save_sample_test_and_benchmark_cache(build_key)
+        entry = self.agent.cache_root() / build_key / "tests" / test_key
+        result_path = entry / "result.json"
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        result["command"] = ["false"]
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        self.assertFalse(self.agent.restore_test_cache(build_key, test_key))
+        self.assertFalse(entry.exists())
+
+    def test_test_cache_rejects_entry_without_checksums(self):
+        build_key = "a" * 64
+        test_key, _ = self._save_sample_test_and_benchmark_cache(build_key)
+        entry = self.agent.cache_root() / build_key / "tests" / test_key
+        meta_path = entry / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta.pop("checksums", None)
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        self.assertFalse(self.agent.restore_test_cache(build_key, test_key))
+        self.assertFalse(entry.exists())
+
+    def test_test_cache_rejects_unsafe_cached_file_name(self):
+        build_key = "a" * 64
+        test_key, _ = self._save_sample_test_and_benchmark_cache(build_key)
+        entry = self.agent.cache_root() / build_key / "tests" / test_key
+        evil = entry / "logs" / "evil name.log"
+        evil.write_text("ok 1\n", encoding="utf-8")
+        meta_path = entry / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["checksums"]["logs/evil name.log"] = hashlib.sha256(
+            evil.read_bytes()
+        ).hexdigest()
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertFalse(self.agent.restore_test_cache(build_key, test_key))
+        self.assertIn("invalid cached file path", out.getvalue())
+        self.assertFalse(entry.exists())
+
+    def test_test_cache_rejects_unexpected_log_names(self):
+        build_key = "a" * 64
+        test_key, _ = self._save_sample_test_and_benchmark_cache(build_key)
+        entry = self.agent.cache_root() / build_key / "tests" / test_key
+        evil = entry / "logs" / "other.log"
+        evil.write_text("ok 1\n", encoding="utf-8")
+        meta_path = entry / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["checksums"]["logs/other.log"] = hashlib.sha256(evil.read_bytes()).hexdigest()
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertFalse(self.agent.restore_test_cache(build_key, test_key))
+        self.assertIn("invalid cached file name", out.getvalue())
+        self.assertFalse(entry.exists())
+
+        test_key, _ = self._save_sample_test_and_benchmark_cache(build_key)
+        entry = self.agent.cache_root() / build_key / "tests" / test_key
+        result_path = entry / "result.json"
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        result["log"] = str(self.pkg_work / "notes.txt")
+        result["runs"][0]["log"] = str(self.pkg_work / "notes.txt")
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["checksums"]["result.json"] = hashlib.sha256(
+            result_path.read_bytes()
+        ).hexdigest()
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertFalse(self.agent.restore_test_cache(build_key, test_key))
+        self.assertIn("invalid cached log name", out.getvalue())
+        self.assertFalse(entry.exists())
+
+    def test_benchmark_cache_rejects_extra_checksummed_file(self):
+        build_key = "b" * 64
+        _, bench_key = self._save_sample_test_and_benchmark_cache(build_key)
+        entry = self.agent.cache_root() / build_key / "benchmark" / bench_key
+        extra = entry / "extra.json"
+        extra.write_text("{}\n", encoding="utf-8")
+        meta_path = entry / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["checksums"]["extra.json"] = hashlib.sha256(extra.read_bytes()).hexdigest()
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertFalse(self.agent.restore_benchmark_cache(build_key, bench_key))
+        self.assertIn("invalid cached file set", out.getvalue())
+        self.assertFalse(entry.exists())
+
+    def test_benchmark_cache_rejects_damaged_bench_json_and_removes_entry(self):
+        build_key = "b" * 64
+        _, bench_key = self._save_sample_test_and_benchmark_cache(build_key)
+        entry = self.agent.cache_root() / build_key / "benchmark" / bench_key
+        (entry / "bench.json").write_text("{\"results\": [broken]\n", encoding="utf-8")
+        self.assertFalse(self.agent.restore_benchmark_cache(build_key, bench_key))
+        self.assertFalse(entry.exists())
+
+    def test_benchmark_cache_rejects_damaged_result_and_removes_entry(self):
+        build_key = "b" * 64
+        _, bench_key = self._save_sample_test_and_benchmark_cache(build_key)
+        entry = self.agent.cache_root() / build_key / "benchmark" / bench_key
+        result_path = entry / "result.json"
+        stage = json.loads(result_path.read_text(encoding="utf-8"))
+        stage["runs"] = 1
+        result_path.write_text(json.dumps(stage), encoding="utf-8")
+        self.assertFalse(self.agent.restore_benchmark_cache(build_key, bench_key))
+        self.assertFalse(entry.exists())
+
+    def test_benchmark_cache_rejects_entry_without_checksums(self):
+        build_key = "b" * 64
+        _, bench_key = self._save_sample_test_and_benchmark_cache(build_key)
+        entry = self.agent.cache_root() / build_key / "benchmark" / bench_key
+        meta_path = entry / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta.pop("checksums", None)
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        self.assertFalse(self.agent.restore_benchmark_cache(build_key, bench_key))
+        self.assertFalse(entry.exists())
+
+    def test_test_and_benchmark_caches_reject_unsafe_cache_keys(self):
+        build_key = "c" * 64
+        test_key, bench_key = self._save_sample_test_and_benchmark_cache(build_key)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.agent.restore_test_cache("../outside", test_key))
+            self.assertFalse(self.agent.restore_test_cache(build_key, "../outside"))
+            self.assertFalse(self.agent.restore_benchmark_cache(build_key, "../outside"))
+        key_dir = self.agent.cache_root() / build_key
+        self.assertTrue((key_dir / "tests" / test_key / "result.json").is_file())
+        self.assertTrue((key_dir / "benchmark" / bench_key / "result.json").is_file())
+
+    def test_test_and_benchmark_caches_reject_symlink_entry(self):
+        build_key = "d" * 64
+        test_key, bench_key = self._save_sample_test_and_benchmark_cache(build_key)
+        for kind, key in (("tests", test_key), ("benchmark", bench_key)):
+            entry = self.agent.cache_root() / build_key / kind / key
+            outside = self.root / f"outside-{kind}"
+            shutil.move(entry, outside)
+            entry.symlink_to(outside, target_is_directory=True)
+            restore = (self.agent.restore_test_cache if kind == "tests"
+                       else self.agent.restore_benchmark_cache)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertFalse(restore(build_key, key))
+            self.assertFalse(entry.is_symlink())
+            self.assertTrue(outside.is_dir())
+
+    def test_test_cache_rejects_non_object_run(self):
+        build_key = "a" * 64
+        test_key, _ = self._save_sample_test_and_benchmark_cache(build_key)
+        entry = self.agent.cache_root() / build_key / "tests" / test_key
+        result_path = entry / "result.json"
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        result["runs"].append("broken")
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        meta_path = entry / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["checksums"]["result.json"] = hashlib.sha256(result_path.read_bytes()).hexdigest()
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.agent.restore_test_cache(build_key, test_key))
+        self.assertFalse(entry.exists())
 
     def test_refresh_cache_ignores_entries_without_deleting_them(self):
         self.assertFalse(parse_args(["--package", "demo"]).refresh_cache)
@@ -1543,6 +1735,149 @@ class SanitizeFlagsTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             kept = sanitize_flags(raw, "extra_ldflags")
         self.assertEqual(kept, "-O3 -fno-plt -Wl,-z,relro,-z,now")
+
+    def test_drops_linker_escape_flags(self):
+        raw = (
+            "-O3 -Xlinker -R -Xlinker . -Xlinker --version-script -Xlinker map "
+            "-Wl,-R,. -Wl,--rpath=. -Wl,-L,. -Wl,--library-path=. "
+            "-Wl,--dynamic-linker=. -Wl,-dynamic-linker=. "
+            "-Wl,--version-script=map -Wl,-version-script,map "
+            "-Wl,-O1,--as-needed -Wl,-z,relro,-z,now"
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            kept = sanitize_flags(raw, "extra_ldflags")
+        self.assertEqual(kept, "-O3 -Wl,-O1,--as-needed -Wl,-z,relro,-z,now")
+        self.assertIn("banned flag", out.getvalue())
+
+    def test_drops_include_escape_flags_and_their_arguments(self):
+        raw = (
+            "-O3 -include evil.h -imacros evil.h -Wp,-include,evil.h "
+            "-Xpreprocessor -include -Xpreprocessor evil.h "
+            "-Xclang -load -Xclang plugin.so -DNDEBUG"
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            kept = sanitize_flags(raw, "extra_cflags")
+        self.assertEqual(kept, "-O3 -DNDEBUG")
+        self.assertIn("banned flag", out.getvalue())
+
+    def test_blocks_linker_path_injection(self):
+        raw = (
+            "-O3 -L. -I. -B. -Xlinker -L -Xlinker . "
+            "-Wl,-T,evil.ld -Wl,--script=evil.ld -Wl,--just-symbols=evil.sym "
+            "-fno-plt"
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            kept = sanitize_flags(raw, "extra_ldflags")
+        self.assertEqual(kept, "-O3 -fno-plt")
+        self.assertIn("banned flag", out.getvalue())
+
+    def test_blocks_linker_escape_after_safe_comma_options(self):
+        raw = (
+            "-O3 -Wl,-O1,-R,. -Wl,--as-needed,-L. -Wl,-O1,-rpath,. "
+            "-Wl,-z,relro,-z,execstack -Wl,-O1,--as-needed,-T,evil.ld "
+            "-Wl,-O1,--plugin=evil.so -Wl,-O1,--version-script,map "
+            "-Wl,-O1,--just-symbols=evil.sym -Wl,-O1,-Map=evil.map "
+            "-Wl,-O1,--as-needed -Wl,-z,relro,-z,now"
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            kept = sanitize_flags(raw, "extra_ldflags")
+        self.assertEqual(kept, "-O3 -Wl,-O1,--as-needed -Wl,-z,relro,-z,now")
+        self.assertIn("banned flag", out.getvalue())
+
+    def test_blocks_single_dash_long_linker_options(self):
+        raw = (
+            "-O3 -Wl,-O1,-library-path,. -Wl,-O1,-just-symbols=evil.sym "
+            "-Wl,-O1,-dependency-file,evil.d -Wl,-O1,-execstack "
+            "-Wl,-O1,-no-relro -Wl,-O1,-z=execstack "
+            "-Wl,-O1,--as-needed -Wl,-z,relro,-z,now"
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            kept = sanitize_flags(raw, "extra_ldflags")
+        self.assertEqual(kept, "-O3 -Wl,-O1,--as-needed -Wl,-z,relro,-z,now")
+        self.assertIn("banned flag", out.getvalue())
+
+    def test_blocks_extra_include_specs_wrapper_and_linker_driver_escapes(self):
+        raw = (
+            "-O3 -iprefix evil -iwithprefix evil -iwithprefixbefore evil "
+            "-specs evil.specs -specs=evil.specs -wrapper evil "
+            "-fuse-ld=evil -fuse-ld=mold -DNDEBUG"
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            kept = sanitize_flags(raw, "extra_cflags")
+        self.assertEqual(kept, "-O3 -fuse-ld=mold -DNDEBUG")
+        self.assertIn("banned flag", out.getvalue())
+
+    def test_blocks_short_abbreviated_linker_options(self):
+        raw = (
+            "-O3 -Wl,--M=evil.map -Wl,--Ma,evil2.map "
+            "-Wl,--ou=evil.out -Wl,--o,evil2.out "
+            "-Wl,--sc=evil.ld -Wl,--sc,evil2.ld "
+            "-Wl,--ju=evil.sym -Wl,--j,evil2.sym "
+            "-Wl,-O1,--as-needed -Wl,-z,relro,-z,now"
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            kept = sanitize_flags(raw, "extra_ldflags")
+        self.assertEqual(kept, "-O3 -Wl,-O1,--as-needed -Wl,-z,relro,-z,now")
+        self.assertIn("banned flag", out.getvalue())
+
+    def test_blocks_abbreviated_linker_options_and_plugin_dir(self):
+        raw = (
+            "-O3 -Wl,-O1,--scr,evil.ld -Wl,-O1,--just,evil.sym "
+            "-Wl,-O1,--just-s,evil.sym -Wl,-O1,--plug,evil.so "
+            "-Wl,-O1,--rpat,. -Wl,-O1,--library-pa,. "
+            "-iplugindir=evil -iplugindir evil "
+            "-Wl,-O1,--as-needed"
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            kept = sanitize_flags(raw, "extra_ldflags")
+        self.assertEqual(kept, "-O3 -Wl,-O1,--as-needed")
+        self.assertIn("banned flag", out.getvalue())
+
+    def test_blocks_rust_linker_and_llvm_argument_escapes(self):
+        raw = (
+            "-C opt-level=3 -C linker=evil -C link-arg=-R "
+            "-C link-args=-T,map -C llvm-args=-foo -Clinker=evil "
+            "-Clink-arg=-R -C target-cpu=native -C lto=thin"
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            kept = sanitize_flags(raw, "rustflags")
+        self.assertEqual(kept, "-C opt-level=3 -C target-cpu=native -C lto=thin")
+        self.assertIn("banned flag", out.getvalue())
+
+    def test_blocks_joined_include_and_assembler_escapes(self):
+        raw = (
+            "-O3 -include=evil.h -includeevil.h -imacros=evil.h "
+            "--include=evil.h -imacrosevil.h -Xlinker=-R "
+            "-Wa,-I. -Wa,--noexecstack -DNDEBUG"
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            kept = sanitize_flags(raw, "extra_cflags")
+        self.assertEqual(kept, "-O3 -DNDEBUG")
+        self.assertIn("banned flag", out.getvalue())
+
+    def test_blocks_plugin_injection(self):
+        raw = (
+            "-O3 -fplugin=evil.so -fpass-plugin=evil.so "
+            "-Xlinker --plugin -Xlinker evil.so "
+            "-Xclang -load -Xclang evil.so "
+            "-Wl,--plugin=evil.so -Wl,--plugin,evil.so -Wl,-plugin,evil.so "
+            "-Wl,--plugin-opt=evil -Wl,-plugin-opt=evil -DNDEBUG"
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            kept = sanitize_flags(raw, "extra_ldflags")
+        self.assertEqual(kept, "-O3 -DNDEBUG")
+        self.assertIn("banned flag", out.getvalue())
 
 
 class LLMClientSafetyTest(unittest.TestCase):
@@ -2416,21 +2751,6 @@ class ChrootDownloadVerificationTest(unittest.TestCase):
                 chroot._debootstrap_from_mirror(say=lambda *_: None)
         extract.assert_called_once_with("debootstrap", chroot.state_dir / "debootstrap-root")
 
-    def test_supplied_keyring_rejects_symlinked_cache(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        chroot = self.make_chroot(tmp)
-        chroot.state_dir.mkdir(parents=True)
-        external = Path(tmp.name) / "external-keyring.gpg"
-        external.write_bytes(b"untrusted keyring")
-        (chroot.state_dir / "ubuntu-archive-keyring.gpg").symlink_to(external)
-        with mock.patch.object(
-            chroot, "_extract_mirror_package", side_effect=RuntimeError("must redownload")
-        ) as extract:
-            with self.assertRaisesRegex(RuntimeError, "must redownload"):
-                chroot._supply_ubuntu_keyring(say=lambda *_: None)
-        extract.assert_called_once_with("ubuntu-keyring", chroot.state_dir / "ubuntu-keyring-root")
-
     def test_mirror_download_does_not_follow_fixed_deb_symlink(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -2495,38 +2815,35 @@ class ChrootDownloadVerificationTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         chroot = self.make_chroot(tmp)
-        script = chroot.state_dir / "debootstrap-root" / "usr" / "sbin" / "debootstrap"
-        db_dir = chroot.state_dir / "debootstrap-root" / "usr" / "share" / "debootstrap"
-        script.parent.mkdir(parents=True)
-        script.write_text("#!/bin/sh\n", encoding="utf-8")
-        db_dir.mkdir(parents=True)
-        chroot.use_preload = False
-        with mock.patch.object(chroot, "_debootstrap_from_mirror", return_value=(script, db_dir)), \
+        with mock.patch.object(chroot, "_debootstrap_from_mirror") as mirror, \
              mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value=None), \
              mock.patch("ryzen_pkg_agent.run") as run_mock:
-            with self.assertRaisesRegex(RuntimeError, "gpgv"):
+            with self.assertRaisesRegex(RuntimeError, "^debootstrap needs gpgv"):
                 chroot._bootstrap_debootstrap(say=lambda *_: None)
+        mirror.assert_not_called()
         run_mock.assert_not_called()
 
     def test_debootstrap_fails_clearly_when_keyring_is_missing(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         chroot = self.make_chroot(tmp)
-        script = chroot.state_dir / "debootstrap-root" / "usr" / "sbin" / "debootstrap"
-        db_dir = chroot.state_dir / "debootstrap-root" / "usr" / "share" / "debootstrap"
         missing = chroot.state_dir / "missing-keyring.gpg"
-        packages = gzip.compress(b"Package: other\nFilename: pool/main/o/other.deb\n")
-        chroot.use_preload = False
-        with mock.patch.object(chroot, "_debootstrap_from_mirror", return_value=(script, db_dir)), \
+        missing_local = chroot.state_dir / "missing-local-keyring.gpg"
+        with mock.patch.object(chroot, "_debootstrap_from_mirror") as mirror, \
              mock.patch.object(ryzen_pkg_agent, "UBUNTU_KEYRING_PATH", missing), \
+             mock.patch.object(ryzen_pkg_agent, "UBUNTU_KEYRING_LOCAL_PATH", missing_local), \
              mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value="/usr/bin/gpgv"), \
-             mock.patch("ryzen_pkg_agent.https_urlopen", return_value=FakeUrlResponse(packages)), \
+             mock.patch("ryzen_pkg_agent.https_urlopen") as urlopen, \
              mock.patch("ryzen_pkg_agent.run") as run_mock:
-            with self.assertRaisesRegex(RuntimeError, "ubuntu-keyring"):
+            with self.assertRaisesRegex(
+                RuntimeError, "^debootstrap needs the Ubuntu archive keyring.*will not download"
+            ):
                 chroot._bootstrap_debootstrap(say=lambda *_: None)
+        mirror.assert_not_called()
+        urlopen.assert_not_called()
         run_mock.assert_not_called()
 
-    def test_debootstrap_supplies_keyring_when_host_keyring_is_missing(self):
+    def test_debootstrap_uses_pinned_local_keyring_when_host_keyring_is_missing(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         chroot = self.make_chroot(tmp)
@@ -2536,31 +2853,13 @@ class ChrootDownloadVerificationTest(unittest.TestCase):
         script.write_text("#!/bin/sh\n", encoding="utf-8")
         db_dir.mkdir(parents=True)
         missing = chroot.state_dir / "missing-keyring.gpg"
-        keyring_data = b"fake keyring package"
-        digest = hashlib.sha256(keyring_data).hexdigest()
-        packages = gzip.compress((
-            "Package: ubuntu-keyring\nVersion: 2024\n"
-            "Filename: pool/main/u/ubuntu-keyring/ubuntu-keyring_2024_all.deb\n"
-            f"SHA256: {digest}\n"
-        ).encode())
-        urls = []
-
-        def fake_urlopen(url, timeout=None):
-            urls.append(url)
-            if url.endswith("/Packages.gz"):
-                return FakeUrlResponse(packages)
-            if url.endswith("/ubuntu-keyring_2024_all.deb"):
-                return FakeUrlResponse(keyring_data)
-            raise AssertionError(url)
-
+        local_keyring = chroot.state_dir / "pinned-keyring.gpg"
+        local_data = b"pinned local keyring"
+        local_keyring.write_bytes(local_data)
         calls = []
 
         def fake_run(cmd, **kwargs):
             calls.append(cmd)
-            if cmd[:2] == ["dpkg-deb", "-x"]:
-                kdir = Path(cmd[3]) / "usr" / "share" / "keyrings"
-                kdir.mkdir(parents=True)
-                (kdir / "ubuntu-archive-keyring.gpg").write_bytes(b"supplied keyring")
             return 0, "", ""
 
         chroot.use_preload = False
@@ -2568,17 +2867,42 @@ class ChrootDownloadVerificationTest(unittest.TestCase):
              mock.patch.object(chroot, "_unshare", return_value=[]), \
              mock.patch.object(chroot, "_prepare_devices"), \
              mock.patch.object(ryzen_pkg_agent, "UBUNTU_KEYRING_PATH", missing), \
+             mock.patch.object(ryzen_pkg_agent, "UBUNTU_KEYRING_LOCAL_PATH", local_keyring), \
+             mock.patch.object(
+                 ryzen_pkg_agent, "UBUNTU_KEYRING_LOCAL_SHA256", hashlib.sha256(local_data).hexdigest()
+             ), \
              mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value="/usr/bin/gpgv"), \
-             mock.patch("ryzen_pkg_agent.https_urlopen", side_effect=fake_urlopen), \
+             mock.patch("ryzen_pkg_agent.https_urlopen") as urlopen, \
              mock.patch("ryzen_pkg_agent.run", side_effect=fake_run), \
              mock.patch.object(chroot, "run", return_value=(0, "", "")):
             chroot._bootstrap_debootstrap(say=lambda *_: None)
-        supplied = chroot.state_dir / "ubuntu-archive-keyring.gpg"
-        self.assertEqual(supplied.read_bytes(), b"supplied keyring")
+        urlopen.assert_not_called()
         cmd = next(cmd for cmd in calls if str(script) in cmd)
-        self.assertIn(f"--keyring={supplied}", cmd)
+        self.assertIn(f"--keyring={local_keyring}", cmd)
         self.assertIn("--force-check-gpg", cmd)
-        self.assertTrue(all(url.startswith("https://") for url in urls))
+
+    def test_debootstrap_rejects_corrupt_pinned_local_keyring(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        chroot = self.make_chroot(tmp)
+        chroot.state_dir.mkdir(parents=True)
+        missing = chroot.state_dir / "missing-keyring.gpg"
+        local_keyring = chroot.state_dir / "pinned-keyring.gpg"
+        local_keyring.write_bytes(b"tampered keyring")
+        with mock.patch.object(chroot, "_debootstrap_from_mirror") as mirror, \
+             mock.patch.object(ryzen_pkg_agent, "UBUNTU_KEYRING_PATH", missing), \
+             mock.patch.object(ryzen_pkg_agent, "UBUNTU_KEYRING_LOCAL_PATH", local_keyring), \
+             mock.patch.object(ryzen_pkg_agent, "UBUNTU_KEYRING_LOCAL_SHA256", "0" * 64), \
+             mock.patch.object(ryzen_pkg_agent.shutil, "which", return_value="/usr/bin/gpgv"), \
+             mock.patch("ryzen_pkg_agent.https_urlopen") as urlopen, \
+             mock.patch("ryzen_pkg_agent.run") as run_mock:
+            with self.assertRaisesRegex(
+                RuntimeError, "^debootstrap needs the Ubuntu archive keyring.*does not match its expected SHA-256"
+            ):
+                chroot._bootstrap_debootstrap(say=lambda *_: None)
+        mirror.assert_not_called()
+        urlopen.assert_not_called()
+        run_mock.assert_not_called()
 
     def test_chroot_apt_sources_use_https(self):
         tmp = tempfile.TemporaryDirectory()
