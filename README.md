@@ -21,6 +21,7 @@ use **Ubuntu 26.04 LTS** instead. The scripts also work there (GCC 15.2, LLVM 21
 | `Dockerfile` | Ubuntu 26.10 image with the full toolchain. |
 | `ubuntu-archive-keyring.gpg` | Pinned local Ubuntu archive keyring for debootstrap Release checks. |
 | `setup_toolchain.sh` | Installs the same tools on an Ubuntu 26.10 or 26.04 host and enables `deb-src`. |
+| `pre-use-check.sh` | Local pre-use check: runs unit tests, the offline pipeline check, and the packaging tool self-check; `--setup` also runs the real setup checks. |
 | `check_test_gate.py` | Self-check: a tuned build with broken behavior must fail the test gate. |
 | `check_pipeline.py` | Self-check: the full pipeline runs offline with a fake LLM server, fixture package, and fake sbuild, reprepro, and pperf (sampler) commands. |
 | `check_cve_sandbox.py` | Self-check: a CVE patch cannot follow a source-tree symlink to `/tmp` inside the chroot. |
@@ -64,6 +65,25 @@ container, builds still cannot see the host's libraries. The image runs as non-r
 user `builder` (UID 1000). Make sure the mounted work directory is writable by that
 user, or add `-u "$(id -u):$(id -g)"`. Package build scripts, tests, and patches run
 in the container, so mount only a dedicated work directory, not sensitive host files.
+
+## Pre-use check
+
+Run `./pre-use-check.sh` before you use the agent. It runs the same checks as
+the CI `checks` job: Python unit tests, the offline pipeline check
+(`check_pipeline.py`), and the packaging tool self-check
+(`check_packaging_tools.py`). The pipeline check builds a fresh clean chroot,
+so it needs network access and either root or working user namespaces.
+
+```bash
+./pre-use-check.sh
+./pre-use-check.sh --setup
+```
+
+`--setup` also runs `check_setup_real.py`, which builds the Docker image and
+runs the real Docker and chroot setup checks. It needs Docker and network
+access, and root or working user namespaces. If your user cannot use user
+namespaces or Docker, run it with `sudo`. The script removes its temporary
+work directory on exit.
 
 ## Continuous integration
 
