@@ -910,6 +910,32 @@ class StageCacheTest(unittest.TestCase):
         self.assertFalse(self.agent.restore_build_cache(key))
         self.assertFalse((self.agent.cache_root() / key).exists())
 
+    def test_build_cache_rejects_symlinked_cached_package(self):
+        key = self.agent.build_cache_key()
+        deb = self.pkg_work / "demo_1.0_amd64.deb"
+        deb.write_bytes(b"debdata")
+        self.agent.save_build_cache(key)
+        cached_deb = self.agent.cache_root() / key / "build" / "debs" / deb.name
+        outside = self.root / "outside.deb"
+        shutil.move(cached_deb, outside)
+        cached_deb.symlink_to(outside)
+        self.assertFalse(self.agent.restore_build_cache(key))
+        self.assertFalse((self.agent.cache_root() / key).exists())
+        self.assertTrue(outside.is_file())
+
+    def test_build_cache_rejects_symlinked_entry(self):
+        key = self.agent.build_cache_key()
+        (self.pkg_work / "demo_1.0_amd64.deb").write_bytes(b"debdata")
+        self.agent.save_build_cache(key)
+        entry = self.agent.cache_root() / key / "build"
+        outside = self.root / "outside-build"
+        shutil.move(entry, outside)
+        entry.symlink_to(outside, target_is_directory=True)
+        self.assertFalse(self.agent.restore_build_cache(key))
+        self.assertFalse(entry.is_symlink())
+        self.assertFalse((self.agent.cache_root() / key).exists())
+        self.assertTrue(outside.is_dir())
+
     def test_build_cache_rejects_corrupt_source_and_removes_entry(self):
         key = self.agent.build_cache_key()
         (self.pkg_work / "demo_1.0_amd64.deb").write_bytes(b"debdata")
@@ -1281,10 +1307,11 @@ class StageCacheTest(unittest.TestCase):
         self.assertFalse(self.agent.restore_benchmark_cache(build_key, bench_key))
         self.assertFalse(entry.exists())
 
-    def test_test_and_benchmark_caches_reject_unsafe_cache_keys(self):
+    def test_caches_reject_unsafe_cache_keys(self):
         build_key = "c" * 64
         test_key, bench_key = self._save_sample_test_and_benchmark_cache(build_key)
         with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.agent.restore_build_cache("../outside"))
             self.assertFalse(self.agent.restore_test_cache("../outside", test_key))
             self.assertFalse(self.agent.restore_test_cache(build_key, "../outside"))
             self.assertFalse(self.agent.restore_benchmark_cache(build_key, "../outside"))
@@ -1306,6 +1333,20 @@ class StageCacheTest(unittest.TestCase):
                 self.assertFalse(restore(build_key, key))
             self.assertFalse(entry.is_symlink())
             self.assertTrue(outside.is_dir())
+
+    def test_test_and_benchmark_caches_reject_symlinked_parent(self):
+        build_key = "e" * 64
+        test_key, bench_key = self._save_sample_test_and_benchmark_cache(build_key)
+        for kind, key in (("tests", test_key), ("benchmark", bench_key)):
+            parent = self.agent.cache_root() / build_key / kind
+            outside = self.root / f"outside-parent-{kind}"
+            shutil.move(parent, outside)
+            parent.symlink_to(outside, target_is_directory=True)
+            restore = (self.agent.restore_test_cache if kind == "tests"
+                       else self.agent.restore_benchmark_cache)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertFalse(restore(build_key, key))
+            self.assertTrue((outside / key / "result.json").is_file())
 
     def test_test_cache_rejects_non_object_run(self):
         build_key = "a" * 64
@@ -1742,6 +1783,7 @@ class SanitizeFlagsTest(unittest.TestCase):
             "-Wl,-R,. -Wl,--rpath=. -Wl,-L,. -Wl,--library-path=. "
             "-Wl,--dynamic-linker=. -Wl,-dynamic-linker=. "
             "-Wl,--version-script=map -Wl,-version-script,map "
+            "-Wl,--sysroot=evil -Wl,-O1,--sysroot,evil "
             "-Wl,-O1,--as-needed -Wl,-z,relro,-z,now"
         )
         out = io.StringIO()
@@ -1839,6 +1881,29 @@ class SanitizeFlagsTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             kept = sanitize_flags(raw, "extra_ldflags")
         self.assertEqual(kept, "-O3 -Wl,-O1,--as-needed")
+        self.assertIn("banned flag", out.getvalue())
+
+    def test_drops_arguments_of_denied_path_flags(self):
+        raw = (
+            "-O3 -isystem evil -iquote evil -idirafter evil -B evil -L evil "
+            "-I evil --sysroot evil -isysroot evil -z execstack "
+            "-imultilib evil -iwithsysroot evil -O2"
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            kept = sanitize_flags(raw, "extra_cflags")
+        self.assertEqual(kept, "-O3 -O2")
+        self.assertIn("banned flag", out.getvalue())
+
+    def test_rust_codegen_pair_drops_with_bad_value(self):
+        raw = (
+            "-C opt-level=3 -C -Wl,--version-script=map -C link-arg=-R "
+            "-C target-cpu=native -C"
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            kept = sanitize_flags(raw, "rustflags")
+        self.assertEqual(kept, "-C opt-level=3 -C target-cpu=native")
         self.assertIn("banned flag", out.getvalue())
 
     def test_blocks_rust_linker_and_llvm_argument_escapes(self):

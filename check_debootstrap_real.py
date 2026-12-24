@@ -247,7 +247,7 @@ def main() -> int:
         print(f"PASS: dpkg-buildpackage built {deb.name} and the binary reports {PKG} {VERSION}", flush=True)
         print("PASS: real chroot bootstrap and package build check finished", flush=True)
         return 0
-    except (CheckFailure, OSError, RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         print(f"FAIL: {exc}", flush=True)
         return 1
     finally:

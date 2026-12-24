@@ -106,9 +106,20 @@ DENY_FLAG_WITH_ARG = (
     "-iprefix",
     "-iwithprefix",
     "-iwithprefixbefore",
+    "-imultilib",
+    "-iwithsysroot",
     "-specs",
     "-wrapper",
     "-iplugindir",
+    "-B",
+    "-L",
+    "-I",
+    "-isystem",
+    "-iquote",
+    "-idirafter",
+    "-isysroot",
+    "--sysroot",
+    "-z",
 )
 
 # Rust -C values that change the linker or pass raw LLVM arguments.
@@ -171,7 +182,7 @@ _WL_DENY_LONG = (
     "--rpath", "--rpath-link", "--library-path", "--dynamic-linker",
     "--version-script", "--plugin", "--plugin-opt", "--script",
     "--just-symbols", "--dependency-file", "--execstack", "--no-relro",
-    "--output", "--Map",
+    "--output", "--Map", "--sysroot",
 )
 _WL_DENY_PREFIXES = (
     "-R", "-rpath", "-L", "-library-path", "-dynamic-linker",
@@ -201,6 +212,14 @@ def _wl_token_banned(token: str) -> bool:
                     and any(full.startswith(name) for full in _WL_DENY_LONG)):
                 return True
     return False
+
+
+def _flag_is_banned(token: str) -> bool:
+    if token.startswith("-fuse-ld="):
+        return token[len("-fuse-ld="):] not in _SAFE_LINKERS
+    if token.startswith("-Wl,"):
+        return _wl_token_banned(token)
+    return token.startswith(DENY_PREFIXES)
 
 
 DEB_PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+$")
@@ -353,10 +372,17 @@ TEMP_CACHE_DIR_RE = re.compile(r"^\.(?:build-tmp-|[0-9a-f]{64}\.tmp-)(\d+)$")
 
 def safe_cache_rel_path(rel: str) -> bool:
     """Return True when a cached file path has only simple relative names."""
-    if not isinstance(rel, str) or not rel or rel.startswith("/"):
-        return False
-    parts = rel.split("/")
-    return all(part not in (".", "..") and CACHE_FILE_NAME_RE.fullmatch(part) for part in parts)
+    return isinstance(rel, str) and all(
+        CACHE_FILE_NAME_RE.fullmatch(part) for part in rel.split("/")
+    )
+
+
+def remove_cache_path(path: Path) -> None:
+    """Remove a file, symlink, or directory tree at path."""
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.exists():
+        shutil.rmtree(path)
 
 
 def pid_is_running(pid: int) -> bool:
@@ -645,24 +671,26 @@ def sanitize_flags(raw, field: str) -> str:
     i = 0
     while i < len(tokens):
         token = tokens[i]
-        if field == "rustflags" and token == "-C" and i + 1 < len(tokens):
-            value = tokens[i + 1]
-            if (not SAFE_FLAG_RE.match(value)
-                    or value.startswith(_RUST_DENY_VALUE_PREFIXES)):
-                print(f"      [safety] drop banned flag in {field}: {token} {value}")
-                i += 2
-                continue
         if not SAFE_FLAG_RE.match(token):
             print(f"      [safety] drop unsafe token in {field}: {token!r}")
-        elif token in DENY_FLAG_WITH_ARG:
+            i += 1
+            continue
+        if field == "rustflags" and token == "-C":
+            value = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if (not value or not SAFE_FLAG_RE.match(value)
+                    or value.startswith("-") or _flag_is_banned(value)):
+                shown = f"{token} {value}" if value else token
+                print(f"      [safety] drop banned flag in {field}: {shown}")
+                i += 2 if value else 1
+                continue
+            kept.extend((token, value))
+            i += 2
+            continue
+        if token in DENY_FLAG_WITH_ARG:
             print(f"      [safety] drop banned flag in {field}: {token}")
             if i + 1 < len(tokens):
                 i += 1
-        elif token.startswith("-fuse-ld=") and token[len("-fuse-ld="):] not in _SAFE_LINKERS:
-            print(f"      [safety] drop banned flag in {field}: {token}")
-        elif token.startswith("-Wl,") and _wl_token_banned(token):
-            print(f"      [safety] drop banned flag in {field}: {token}")
-        elif token.startswith(DENY_PREFIXES):
+        elif _flag_is_banned(token):
             print(f"      [safety] drop banned flag in {field}: {token}")
         else:
             kept.append(token)
@@ -1722,30 +1750,17 @@ class DebianOptimizerAgent:
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
-    def drop_corrupt_build_cache(self, key: str, reason: str) -> None:
-        """Remove a corrupt build cache key so the build runs again."""
-        key_dir = self.cache_root() / key
-        print(f"      Build cache entry {key[:12]} is corrupt ({reason}); removing it.")
-        try:
-            if key_dir.exists():
-                shutil.rmtree(key_dir)
-        except OSError as exc:
-            print(f"      warning: could not remove corrupt build cache: {exc}")
-
     def drop_corrupt_cache_entry(self, label: str, entry: Path, key: str, reason: str) -> None:
-        """Remove one corrupt test or benchmark cache entry."""
+        """Remove one corrupt build, test, or benchmark cache entry."""
         print(f"      {label} cache entry {key[:12]} is corrupt ({reason}); removing it.")
         try:
-            if entry.is_symlink():
-                entry.unlink()
-            elif entry.exists():
-                shutil.rmtree(entry)
+            remove_cache_path(entry)
         except OSError as exc:
             print(f"      warning: could not remove corrupt {label.lower()} cache: {exc}")
 
     def read_result_cache_meta(self, entry: Path, build_key: str, key: str) -> tuple[dict | None, str]:
         meta_path = entry / "meta.json"
-        if not meta_path.is_file():
+        if not _resolved_within(meta_path, entry) or not meta_path.is_file():
             return None, "missing cached files"
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -1767,7 +1782,7 @@ class DebianOptimizerAgent:
             if not safe_cache_rel_path(rel):
                 return False, "invalid cached file path"
             path = entry / rel
-            if path.is_symlink() or not path.is_file() or sha256_file(path) != expected:
+            if not _resolved_within(path, entry) or not path.is_file() or sha256_file(path) != expected:
                 return False, f"checksum mismatch for {rel}"
         for path in entry.rglob("*"):
             rel = path.relative_to(entry).as_posix()
@@ -1779,7 +1794,7 @@ class DebianOptimizerAgent:
                 return False, f"unexpected cached file {rel}"
         return True, ""
 
-    def build_cache_is_valid(self, key: str, entry: Path, meta: dict) -> tuple[bool, str]:
+    def build_cache_is_valid(self, entry: Path, meta: dict) -> tuple[bool, str]:
         """Check cached build files against the saved checksums."""
         checksums = meta.get("checksums")
         source_hash = meta.get("source_hash")
@@ -1789,22 +1804,22 @@ class DebianOptimizerAgent:
         for rel, expected in checksums.items():
             if not isinstance(rel, str) or not isinstance(expected, str):
                 return False, "invalid checksum metadata"
-            rel_path = Path(rel)
-            if rel_path.is_absolute() or ".." in rel_path.parts:
+            if not safe_cache_rel_path(rel):
                 return False, "invalid cached file path"
-            path = entry / rel_path
-            if not path.is_file() or sha256_file(path) != expected:
+            path = entry / rel
+            if not _resolved_within(path, entry) or not path.is_file() or sha256_file(path) != expected:
                 return False, f"checksum mismatch for {rel}"
         for path in entry.rglob("*"):
-            if not path.is_file():
-                continue
             rel = path.relative_to(entry).as_posix()
             if rel == "meta.json" or rel.startswith("source/"):
                 continue
-            if rel not in checksums:
+            if path.is_symlink():
+                return False, f"unexpected cached symlink {rel}"
+            if path.is_file() and rel not in checksums:
                 return False, f"unexpected cached file {rel}"
         source_dir = entry / "source"
-        if not source_dir.is_dir() or source_tree_hash(source_dir) != source_hash:
+        if (source_dir.is_symlink() or not source_dir.is_dir()
+                or source_tree_hash(source_dir) != source_hash):
             return False, "source tree checksum mismatch"
         return True, ""
 
@@ -1815,39 +1830,55 @@ class DebianOptimizerAgent:
         if self.refresh_cache_requested():
             print("      Cache refresh: ignoring cached build.")
             return False
-        key_dir = self.cache_root() / key
+        if not (isinstance(key, str) and CACHE_KEY_RE.fullmatch(key)):
+            print("      Build cache entry has an unsafe cache key; ignoring it.")
+            return False
+        cache_root = self.cache_root()
+        key_dir = cache_root / key
         entry = key_dir / "build"
+        if not key_dir.exists() and not key_dir.is_symlink():
+            return False
+        if not _resolved_within(key_dir, cache_root):
+            if key_dir.is_symlink():
+                self.drop_corrupt_cache_entry("Build", key_dir, key, "invalid cache path")
+            else:
+                print("      Build cache entry path has a symlink; ignoring it.")
+            return False
+        if entry.is_symlink():
+            self.drop_corrupt_cache_entry("Build", key_dir, key, "invalid cache path")
+            return False
         meta_path = entry / "meta.json"
         source_dir = entry / "source"
         debs_dir = entry / "debs"
-        if not key_dir.exists():
-            return False
-        if not meta_path.is_file() or not source_dir.is_dir() or not debs_dir.is_dir():
-            self.drop_corrupt_build_cache(key, "missing cached files")
+        if (not entry.is_dir()
+                or not _resolved_within(meta_path, entry) or not meta_path.is_file()
+                or source_dir.is_symlink() or not source_dir.is_dir()
+                or debs_dir.is_symlink() or not debs_dir.is_dir()):
+            self.drop_corrupt_cache_entry("Build", key_dir, key, "missing cached files")
             return False
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            self.drop_corrupt_build_cache(key, "unreadable metadata")
+            self.drop_corrupt_cache_entry("Build", key_dir, key, "unreadable metadata")
             return False
         if (not isinstance(meta, dict) or meta.get("schema") != CACHE_SCHEMA
                 or meta.get("key") != key):
-            self.drop_corrupt_build_cache(key, "wrong cache metadata")
+            self.drop_corrupt_cache_entry("Build", key_dir, key, "wrong cache metadata")
             return False
         debs = sorted(debs_dir.glob("*.deb"))
         if not debs:
-            self.drop_corrupt_build_cache(key, "no cached packages")
+            self.drop_corrupt_cache_entry("Build", key_dir, key, "no cached packages")
             return False
-        valid, reason = self.build_cache_is_valid(key, entry, meta)
+        valid, reason = self.build_cache_is_valid(entry, meta)
         if not valid:
-            self.drop_corrupt_build_cache(key, reason)
+            self.drop_corrupt_cache_entry("Build", key_dir, key, reason)
             return False
         raw_log_name = meta.get("build_log")
         if raw_log_name is None:
             log_name = "build-1.log"
         elif (not isinstance(raw_log_name, str)
                 or not BUILD_LOG_NAME_RE.fullmatch(raw_log_name)):
-            self.drop_corrupt_build_cache(key, "invalid build log name")
+            self.drop_corrupt_cache_entry("Build", key_dir, key, "invalid build log name")
             return False
         else:
             log_name = raw_log_name
@@ -1918,8 +1949,7 @@ class DebianOptimizerAgent:
                 meta["build_log"] = self.success_log.name
                 checksums["build.log"] = sha256_file(tmp / "build.log")
             (tmp / "meta.json").write_text(self.redacted_json(meta), encoding="utf-8")
-            if entry.exists():
-                shutil.rmtree(entry)
+            remove_cache_path(entry)
             tmp.replace(entry)
             print(f"      Build cache saved: key {key[:12]}")
         except OSError as exc:
@@ -2030,13 +2060,20 @@ class DebianOptimizerAgent:
                 and isinstance(test_key, str) and CACHE_KEY_RE.fullmatch(test_key)):
             print("      Tests cache entry has an unsafe cache key; ignoring it.")
             return False
-        entry = self.cache_root() / build_key / "tests" / test_key
-        if not entry.exists():
+        cache_root = self.cache_root()
+        entry = cache_root / build_key / "tests" / test_key
+        if not entry.exists() and not entry.is_symlink():
+            return False
+        if not _resolved_within(entry, cache_root):
+            if entry.is_symlink():
+                self.drop_corrupt_cache_entry("Tests", entry, test_key, "invalid cache path")
+            else:
+                print("      Tests cache entry path has a symlink; ignoring it.")
             return False
         result_path = entry / "result.json"
         logs_dir = entry / "logs"
-        if (entry.is_symlink() or not entry.is_dir()
-                or not result_path.is_file() or not logs_dir.is_dir()):
+        if (not entry.is_dir() or not result_path.is_file()
+                or logs_dir.is_symlink() or not logs_dir.is_dir()):
             self.drop_corrupt_cache_entry("Tests", entry, test_key, "missing cached files")
             return False
         meta, reason = self.read_result_cache_meta(entry, build_key, test_key)
@@ -2143,8 +2180,7 @@ class DebianOptimizerAgent:
                 "checksums": checksums,
             }
             (tmp / "meta.json").write_text(self.redacted_json(meta), encoding="utf-8")
-            if entry.exists():
-                shutil.rmtree(entry)
+            remove_cache_path(entry)
             tmp.replace(entry)
             print(f"      Tests cache saved: key {test_key[:12]}")
         except OSError as exc:
@@ -2174,13 +2210,19 @@ class DebianOptimizerAgent:
                 and isinstance(bench_key, str) and CACHE_KEY_RE.fullmatch(bench_key)):
             print("      Benchmark cache entry has an unsafe cache key; ignoring it.")
             return False
-        entry = self.cache_root() / build_key / "benchmark" / bench_key
-        if not entry.exists():
+        cache_root = self.cache_root()
+        entry = cache_root / build_key / "benchmark" / bench_key
+        if not entry.exists() and not entry.is_symlink():
+            return False
+        if not _resolved_within(entry, cache_root):
+            if entry.is_symlink():
+                self.drop_corrupt_cache_entry("Benchmark", entry, bench_key, "invalid cache path")
+            else:
+                print("      Benchmark cache entry path has a symlink; ignoring it.")
             return False
         result_path = entry / "result.json"
         bench_json = entry / "bench.json"
-        if (entry.is_symlink() or not entry.is_dir()
-                or not result_path.is_file() or not bench_json.is_file()):
+        if not entry.is_dir() or not result_path.is_file() or not bench_json.is_file():
             self.drop_corrupt_cache_entry("Benchmark", entry, bench_key, "missing cached files")
             return False
         meta, reason = self.read_result_cache_meta(entry, build_key, bench_key)
@@ -2242,8 +2284,7 @@ class DebianOptimizerAgent:
                 },
             }
             (tmp / "meta.json").write_text(self.redacted_json(meta), encoding="utf-8")
-            if entry.exists():
-                shutil.rmtree(entry)
+            remove_cache_path(entry)
             tmp.replace(entry)
             print(f"      Benchmark cache saved: key {bench_key[:12]}")
         except OSError as exc:

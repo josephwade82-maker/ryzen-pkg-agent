@@ -34,7 +34,7 @@ from pathlib import Path
 
 import ryzen_pkg_agent
 from check_debootstrap_real import (
-    DEFAULT_MIRROR, PKG, VERSION, CheckFailure, require, write_fixture,
+    DEFAULT_MIRROR, PKG, VERSION, require, write_fixture,
 )
 from ryzen_pkg_agent import os_release_field, tail
 
@@ -307,7 +307,7 @@ def main() -> int:
         print("== Docker setup check ==", flush=True)
         try:
             run_docker_stage(args, series)
-        except (CheckFailure, OSError, RuntimeError, ValueError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             print(f"FAIL: Docker setup: {exc}", flush=True)
             failures.append("Docker setup")
 
@@ -315,7 +315,7 @@ def main() -> int:
         print("== Chroot setup check ==", flush=True)
         try:
             run_chroot_stage(args, series)
-        except (CheckFailure, OSError, RuntimeError, ValueError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             print(f"FAIL: chroot setup: {exc}", flush=True)
             failures.append("chroot setup")
 
